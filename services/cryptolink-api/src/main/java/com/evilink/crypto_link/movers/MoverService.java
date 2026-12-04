@@ -19,7 +19,8 @@ public class MoverService {
         this.historyRepo = historyRepo;
     }
 
-    
+    private static final String VALID_SOURCE = "price-history-db";
+
     public MoversResult getMovers(
         List<String> symbols,
         String fiat,
@@ -28,40 +29,30 @@ public class MoverService {
         List<TrendService.TrendRow> trends =
             trendService.getTrends(symbols, fiat);
 
-        List<TrendService.TrendRow> validTrends =
-            trends.stream()
-                .filter(t ->
-                    "price-history-db".equalsIgnoreCase(
-                        t.source()))
-                    .toList();
+        List<TrendService.TrendRow> validTrends = trends.stream()
+            .filter(t -> VALID_SOURCE.equalsIgnoreCase(t.source()))
+            .filter(t -> t.changePct() != null)
+            .toList();
 
-        List<TrendService.TrendRow> gainers =
-            validTrends.stream()
-                .filter(t ->
-                    t.changePct() != null &&
-                    t.changePct().compareTo(
-                        BigDecimal.ZERO) > 0)
-                .sorted(
-                    Comparator.comparing(
-                        TrendService.TrendRow::changePct
-                    ).reversed()
-                )
-                .limit(limit)
-                .toList();
+        List<TrendService.TrendRow> gainers = validTrends.stream()
+            .filter(t -> t.changePct().signum() > 0)
+            .sorted(
+                Comparator.comparing(
+                    TrendService.TrendRow::changePct
+                ).reversed()
+            )
+            .limit(limit)
+            .toList();
 
-        List<TrendService.TrendRow> losers =
-            validTrends.stream()
-                .filter(t ->
-                    t.changePct() != null &&
-                    t.changePct().compareTo(
-                        BigDecimal.ZERO) < 0)
-                .sorted(
-                    Comparator.comparing(
-                        TrendService.TrendRow::changePct
-                    )
+        List<TrendService.TrendRow> losers = validTrends.stream()
+            .filter(t -> t.changePct().signum() < 0)
+            .sorted(
+                Comparator.comparing(
+                    TrendService.TrendRow::changePct
                 )
-                .limit(limit)
-                .toList();
+            )
+            .limit(limit)
+            .toList();
 
         return new MoversResult(gainers, losers);
     }
