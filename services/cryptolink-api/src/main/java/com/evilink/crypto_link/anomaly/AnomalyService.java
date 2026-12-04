@@ -11,23 +11,47 @@ import java.util.List;
 @Service
 public class AnomalyService {
 
+    private static final String VALID_SOURCE = "price-history-db";
+
+    private static final double ANOMALY_THRESHOLD = 1.8;
+    private static final double HIGH_THRESHOLD = 2.5;
+
     private final MomentumService momentumService;
 
     public AnomalyService(MomentumService momentumService) {
         this.momentumService = momentumService;
     }
 
-    public AnomalyResult getAnomalies(List<String> symbols, String fiat) {
-        List<MomentumService.MomentumRow> momentum = momentumService.getMomentum(symbols, fiat);
+    public AnomalyResult getAnomalies(
+        List<String> symbols,
+        String fiat
+    ) {
+        List<MomentumService.MomentumRow> momentum =
+            momentumService.getMomentum(symbols, fiat);
 
         List<MomentumService.MomentumRow> usable = momentum.stream()
-            .filter(m -> !"insufficient-history".equalsIgnoreCase(m.source()))
+            .filter(m -> VALID_SOURCE.equalsIgnoreCase(m.source()))
             .toList();
+
+        int total = momentum.size();
+        int valid = usable.size();
 
         if (usable.isEmpty()) {
             return new AnomalyResult(
                 List.of(),
-                "Not enough recent history yet to judge what counts as unusual."
+                "Not enough valid recent history to evaluate anomalies."
+            );
+        }
+
+        if (valid < 2) {
+            return new AnomalyResult(
+                List.of(),
+                appendCoverage(
+                    "At least two symbols with valid history are required "
+                        + "for a group-relative anomaly comparison.",
+                    valid,
+                    total
+                )
             );
         }
 
@@ -44,58 +68,82 @@ public class AnomalyService {
         List<AnomalyRow> anomalies = new ArrayList<>();
 
         for (MomentumService.MomentumRow m : usable) {
-            double absChange = Math.abs(m.changePct().doubleValue());
+
+            double changePct = m.changePct().doubleValue();
+            double absChange = Math.abs(changePct);
             double score = m.score().doubleValue();
 
-            boolean unusualMove = avgAbsChange > 0 && absChange > avgAbsChange * 1.8;
-            boolean unusualMomentum = avgScore > 0 && score > avgScore * 1.8;
+            boolean unusualMove =
+                avgAbsChange > 0
+                    && absChange > avgAbsChange * ANOMALY_THRESHOLD;
 
-            if (unusualMove || unusualMomentum) {
-                String type = unusualMomentum ? "momentum_spike" : "unusual_move";
+            boolean unusualMomentum =
+                avgScore > 0
+                    && score > avgScore * ANOMALY_THRESHOLD;
 
-                double signalScore = Math.max(
-                    avgAbsChange > 0 ? absChange / avgAbsChange : 1.0,
-                    avgScore > 0 ? score / avgScore : 1.0
-                );
-
-                String severity;
-                if (signalScore >= 2.5) {
-                    severity = "high";
-                } else if (signalScore >= 1.8) {
-                    severity = "medium";
-                } else {
-                    severity = "low";
-                }
-
-                // TEXTO RICO: compuesto de datos REALES (magnitud, severidad, dirección),
-                // no una frase fija. Varía porque los números varían, sin inventar nada.
-                String detail = buildDetail(
-                    m.symbol(),
-                    unusualMomentum,
-                    severity,
-                    signalScore,
-                    m.changePct().doubleValue()
-                );
-
-                anomalies.add(new AnomalyRow(
-                    m.symbol(),
-                    type,
-                    severity,
-                    round(signalScore),
-                    detail
-                ));
+            if (!unusualMove && !unusualMomentum) {
+                continue;
             }
+
+            double moveRatio =
+                avgAbsChange > 0
+                    ? absChange / avgAbsChange
+                    : 0.0;
+
+            double momentumRatio =
+                avgScore > 0
+                    ? score / avgScore
+                    : 0.0;
+
+            // Select the dimension responsible for the signal.
+            // Preserve momentum preference when both ratios are equal.
+            boolean isMomentum =
+                unusualMomentum
+                    && (!unusualMove || momentumRatio >= moveRatio);
+
+            String type = isMomentum
+                ? "momentum_spike"
+                : "unusual_move";
+
+            double signalScore = isMomentum
+                ? momentumRatio
+                : moveRatio;
+
+            String severity = signalScore >= HIGH_THRESHOLD
+                ? "high"
+                : "medium";
+
+            String detail = buildDetail(
+                m.symbol(),
+                isMomentum,
+                severity,
+                signalScore,
+                changePct
+            );
+
+            anomalies.add(new AnomalyRow(
+                m.symbol(),
+                type,
+                severity,
+                round(signalScore),
+                detail
+            ));
         }
 
-        String summary = buildSummary(anomalies);
+        String summary = appendCoverage(
+            buildSummary(anomalies),
+            valid,
+            total
+        );
 
         return new AnomalyResult(anomalies, summary);
     }
 
     /**
-     * Detail construido de datos reales: cuántas veces sobre el promedio del grupo
-     * (signalScore), si es momentum o variación, la dirección, y la severidad.
-     * Dos anomalías distintas leen distinto porque SUS NÚMEROS son distintos.
+     * Describes the dimension that generated the anomaly.
+     *
+     * The score represents a multiple of the valid group average,
+     * not a probability of risk or a historical anomaly.
      */
     private String buildDetail(
         String symbol,
@@ -104,57 +152,93 @@ public class AnomalyService {
         double signalScore,
         double changePct
     ) {
-        // "2.4x" — cuántas veces por encima del promedio del grupo
-        String multiple = round(signalScore).stripTrailingZeros().toPlainString() + "x";
+        String multiple = round(signalScore)
+            .stripTrailingZeros()
+            .toPlainString() + "x";
 
-        String dimension = isMomentum ? "momentum" : "price variation";
+        String dimension = isMomentum
+            ? "momentum"
+            : "absolute price variation";
 
-        // dirección solo aplica de forma clara al movimiento de precio
-        String direction;
+        String direction = "";
+
         if (!isMomentum) {
-            direction = changePct > 0 ? " to the upside" : changePct < 0 ? " to the downside" : "";
-        } else {
-            direction = "";
+            direction = changePct > 0
+                ? " to the upside"
+                : changePct < 0
+                    ? " to the downside"
+                    : "";
         }
 
-        // frase base según severidad — el adverbio refleja el dato, no adorno al azar
-        String intensity = switch (severity) {
-            case "high" -> "sharply";
-            case "medium" -> "clearly";
-            default -> "modestly";
-        };
+        String intensity = "high".equals(severity)
+            ? "sharply"
+            : "clearly";
 
-        // ej: "APT is running clearly ahead of the group on momentum, about 2.1x the group average."
-        // ej: "SOL is moving sharply ahead of the group on price variation to the upside, about 2.7x the group average."
         return symbol
             + " is running " + intensity
-            + " ahead of the group on " + dimension + direction
-            + ", about " + multiple + " the group average.";
+            + " ahead of the group on "
+            + dimension + direction
+            + ", about " + multiple
+            + " the group average.";
     }
 
     /**
-     * Summary que refleja cuántas y de qué severidad, en vez de una frase fija.
+     * Summarizes group-relative deviations without implying
+     * historical abnormality or predictive capability.
      */
     private String buildSummary(List<AnomalyRow> anomalies) {
+
         if (anomalies.isEmpty()) {
-            return "Nothing is moving far enough from the group to stand out right now.";
+            return "No significant deviations were detected "
+                + "among the evaluated symbols.";
         }
 
-        long high = anomalies.stream().filter(a -> "high".equals(a.severity())).count();
+        long high = anomalies.stream()
+            .filter(a -> "high".equals(a.severity()))
+            .count();
+
         int total = anomalies.size();
 
         String noun = total == 1 ? "signal" : "signals";
 
         if (high > 0) {
-            String highNoun = high == 1 ? "one standing out strongly" : high + " standing out strongly";
-            return total + " " + noun + " outside the recent pattern, with " + highNoun + ".";
+
+            String highNoun = high == 1
+                ? "one standing out strongly"
+                : high + " standing out strongly";
+
+            return total + " " + noun
+                + " above the group-relative anomaly threshold, with "
+                + highNoun + ".";
         }
 
-        return total + " " + noun + " drifting outside the recent pattern, none extreme.";
+        return total + " " + noun
+            + " above the group-relative anomaly threshold, "
+            + "none classified as high.";
+    }
+
+    /**
+     * Makes partial data coverage explicit without changing
+     * the existing response contract.
+     */
+    private String appendCoverage(
+        String summary,
+        int valid,
+        int total
+    ) {
+        if (valid == total) {
+            return summary;
+        }
+
+        return summary
+            + " Evaluated " + valid
+            + " of " + total
+            + " returned symbols with valid history.";
     }
 
     private BigDecimal round(double n) {
-        return BigDecimal.valueOf(n).setScale(2, RoundingMode.HALF_UP);
+        return BigDecimal.valueOf(n)
+            .setScale(2, RoundingMode.HALF_UP);
     }
 
     public record AnomalyRow(
