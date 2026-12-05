@@ -33,6 +33,9 @@ public class MarketHealthService {
      * Salud sobre el universo activo (default honesto cuando no se pasan símbolos).
      * Reusa la MISMA definición de universo que el régimen (single source of truth).
      */
+
+    private static final String VALID_SOURCE = "price-history-db";
+
     public MarketHealthResult getUniverseMarketHealth(String fiat) {
         List<String> universe = regimeService.activeUniverse(fiat);
         if (universe.isEmpty()) {
@@ -72,12 +75,14 @@ public class MarketHealthService {
         }
 
         // 2) Momentum quality
-        long usefulMomentum = momentum.stream()
-            .filter(m -> !"insufficient-history".equalsIgnoreCase(m.source()))
-            .count();
 
-        long lowMomentum = momentum.stream()
-            .filter(m -> !"insufficient-history".equalsIgnoreCase(m.source()))
+        var validMomentum = momentum.stream()
+            .filter(m -> VALID_SOURCE.equalsIgnoreCase(m.source()))
+            .toList();
+
+        long usefulMomentum = validMomentum.size();
+
+        long lowMomentum = validMomentum.stream()
             .filter(m -> "low".equalsIgnoreCase(m.strength()))
             .count();
 
@@ -104,15 +109,28 @@ public class MarketHealthService {
         score -= (int) (mediumRisk * 10);
         score -= (int) (lowRisk * 4);
 
-        // 4) Anomalies — TASA con baseline (~10-15% es cola natural, no estrés)
-        long anomalyCount = anomalies.anomalies().size();
-        int n = Math.max(1, symbols.size());
-        double anomalyRate = anomalyCount / (double) n;
-        if (anomalyRate >= 0.35) score -= 20;
-        else if (anomalyRate >= 0.25) score -= 10;
-        else if (anomalyRate >= 0.18) score -= 4;
-        // < 18% = cola normal → sin penalización
+        // 4) Group-relative anomaly rate.
+        // Thresholds are heuristic, not statistical confidence levels.
 
+        long anomalyCount = anomalies.anomalies().size();
+
+        int n = Math.max(1, symbols.size());
+
+        double anomalyRate = anomalyCount / (double) n;
+
+        int anomalyPenalty = 0;
+
+        if (anomalyRate >= 0.35) {
+            anomalyPenalty = 20;
+        } else if (anomalyRate >= 0.25) {
+            anomalyPenalty = 10;
+        } else if (anomalyRate >= 0.18) {
+            anomalyPenalty = 4;
+        }
+
+        score -= anomalyPenalty;
+
+        // Enforce the valid health score range (0-100).
         score = Math.max(0, Math.min(100, score));
 
         String state;
@@ -132,7 +150,7 @@ public class MarketHealthService {
             state, regimeState, confidence,
             usefulMomentum, lowMomentum,
             highRisk, mediumRisk, lowRisk,
-            anomalyCount
+            anomalyCount, anomalyPenalty
         );
 
         return new MarketHealthResult(state, score, summary);
@@ -142,13 +160,19 @@ public class MarketHealthService {
      * Summary que nombra los drivers reales del score. Recolecta los factores que
      * de verdad pesaron y arma una frase con ellos, en vez de un texto fijo.
      */
+    
     private String buildSummary(
-        String state, String regimeState, double confidence,
-        long usefulMomentum, long lowMomentum,
-        long highRisk, long mediumRisk, long lowRisk,
-        long anomalyCount
+        String state,
+        String regimeState,
+        double confidence,
+        long usefulMomentum,
+        long lowMomentum,
+        long highRisk,
+        long mediumRisk,
+        long lowRisk,
+        long anomalyCount,
+        int anomalyPenalty
     ) {
-        // encabezado según estado
         String head = switch (state) {
             case "healthy" -> "Conditions look healthy";
             case "stable" -> "Conditions are stable";
@@ -156,47 +180,98 @@ public class MarketHealthService {
             default -> "Conditions are under pressure";
         };
 
-        // recolectar los factores que realmente pesaron (datos reales)
         List<String> drivers = new ArrayList<>();
 
+        // 1) Regime contribution
         if ("bearish".equalsIgnoreCase(regimeState)) {
             drivers.add("a bearish regime");
+
         } else if ("mixed".equalsIgnoreCase(regimeState)) {
             drivers.add("a mixed regime");
+
+        } else if ("neutral".equalsIgnoreCase(regimeState)) {
+            drivers.add("a neutral regime");
+
         } else if ("bullish".equalsIgnoreCase(regimeState)) {
             drivers.add("a bullish regime");
         }
 
-        if (confidence < 0.25) {
-            drivers.add("low read confidence");
+        // 2) Directional bias
+        // Confidence measures directional strength,
+        // not statistical confidence or data quality.
+
+        if (confidence < 0.10) {
+            drivers.add("very weak directional bias");
+
+        } else if (confidence < 0.25) {
+            drivers.add("weak directional bias");
+
+        } else if (confidence < 0.50) {
+            drivers.add("limited directional bias");
         }
 
+        // 3) Momentum
         if (usefulMomentum == 0) {
             drivers.add("no usable momentum history");
+
         } else if (lowMomentum == usefulMomentum) {
-            drivers.add("weak momentum across the board");
+            drivers.add("weak momentum across evaluated assets");
         }
 
-        long totalRisk = highRisk + mediumRisk + lowRisk;
+        // 4) Risk flags
         if (highRisk > 0) {
-            drivers.add(highRisk + " high-severity risk " + (highRisk == 1 ? "flag" : "flags"));
-        } else if (totalRisk > 0) {
-            drivers.add(totalRisk + " risk " + (totalRisk == 1 ? "flag" : "flags"));
+            drivers.add(
+                highRisk + " high-severity risk "
+                + (highRisk == 1 ? "flag" : "flags")
+            );
         }
 
-        if (anomalyCount > 0) {
-            drivers.add(anomalyCount + " " + (anomalyCount == 1 ? "anomaly" : "anomalies"));
+        if (mediumRisk > 0) {
+            drivers.add(
+                mediumRisk + " medium-severity risk "
+                + (mediumRisk == 1 ? "flag" : "flags")
+            );
         }
+
+        if (lowRisk > 0) {
+            drivers.add(
+                lowRisk + " low-severity risk "
+                + (lowRisk == 1 ? "flag" : "flags")
+            );
+        }
+
+        // 5) Anomalies that actually affected the score
+        if (anomalyPenalty > 0) {
+            drivers.add(
+                anomalyCount + " group-relative "
+                + (anomalyCount == 1 ? "anomaly" : "anomalies")
+            );
+        }
+
+        String summary;
 
         if (drivers.isEmpty()) {
-            // healthy sin drivers negativos: lo positivo también es un dato real
-            return head + " — no risk flags or anomalies, and the regime is holding.";
+            summary = head
+                + " — no score-reducing factors were identified.";
+        } else {
+            summary = head
+                + " — reflecting "
+                + joinReadable(drivers)
+                + ".";
         }
 
-        // unir los drivers de forma legible: "a, b and c"
-        String joined = joinReadable(drivers);
-        return head + " — driven by " + joined + ".";
+        // Report anomalies below the penalty threshold
+        // without presenting them as score drivers.
+        if (anomalyCount > 0 && anomalyPenalty == 0) {
+            summary += " Detected " + anomalyCount
+                + " group-relative "
+                + (anomalyCount == 1 ? "anomaly" : "anomalies")
+                + " below the health penalty threshold.";
+        }
+
+        return summary;
     }
+
 
     /** Une una lista como "a", "a and b", "a, b and c". */
     private String joinReadable(List<String> parts) {

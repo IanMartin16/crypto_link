@@ -30,43 +30,102 @@ public class SocialPulseService {
         this.regimeService = regimeService;
     }
 
-    public SocialPulseResult getSocialPulse(List<String> symbols, String fiat) {
-        var trends = trendService.getTrends(symbols, fiat);
-        var momentum = momentumService.getMomentum(symbols, fiat);
+    private static final String VALID_SOURCE = "price-history-db";
+
+    public SocialPulseResult getSocialPulse(
+        List<String> symbols,
+        String fiat
+    ) {
+        var trendRows = trendService.getTrends(symbols, fiat);
+        var momentumRows = momentumService.getMomentum(symbols, fiat);
+
+        var trends = trendRows.stream()
+            .filter(t -> VALID_SOURCE.equalsIgnoreCase(t.source()))
+            .filter(t -> t.score() != null)
+            .toList();
+
+        var momentum = momentumRows.stream()
+            .filter(m -> VALID_SOURCE.equalsIgnoreCase(m.source()))
+            .filter(m -> m.score() != null)
+            .toList();
+
+        // No valid data must not be interpreted as market neutrality.
+        if (trends.isEmpty() && momentum.isEmpty()) {
+            return new SocialPulseResult(
+                "neutral",
+                0,
+                "low",
+                "low",
+                "mixed",
+                "Not enough valid recent history to evaluate market pulse.",
+                List.of(),
+                List.of("insufficient history")
+            );
+        }
+
         var movers = moverService.getMovers(symbols, fiat, 3);
         var regime = regimeService.getRegime(symbols, fiat);
 
-        double trendAvg = trends.isEmpty()
-            ? 0.0
-            : trends.stream()
+        double trendAvg = trends.stream()
                 .mapToDouble(t -> Math.abs(t.score().doubleValue()))
                 .average()
                 .orElse(0.0);
 
         double momentumAvg = momentum.stream()
-            .filter(m -> !"insufficient-history".equalsIgnoreCase(m.source()))
-            .mapToDouble(m -> Math.abs(m.score().doubleValue()))
-            .average()
-            .orElse(0.0);
+                .mapToDouble(m -> Math.abs(m.score().doubleValue()))
+                .average()
+                .orElse(0.0);
 
-        int moverCount = (movers.gainers() == null ? 0 : movers.gainers().size())
+        int moverCount =
+            (movers.gainers() == null ? 0 : movers.gainers().size())
             + (movers.losers() == null ? 0 : movers.losers().size());
 
         double regimeConfidence = regime.confidence().doubleValue();
 
-        String state = deriveState(regime.state(), trendAvg, momentumAvg, moverCount);
-        String breadth = deriveBreadth(moverCount, trends.size());
-        String conviction = deriveConviction(regimeConfidence, trendAvg, momentumAvg);
+        String state = deriveState(
+            regime.state(),
+            trendAvg,
+            momentumAvg,
+            moverCount
+        );
+
+        String breadth = deriveBreadth(
+            moverCount,
+            trends.size()
+        );
+
+        String conviction = deriveConviction(
+            regimeConfidence,
+            trendAvg,
+            momentumAvg
+        );
+
         String leadership = deriveLeadership(trends, momentum);
 
-        List<String> topAssets = buildTopAssets(trends, momentum, movers);
-        List<String> tags = buildTags(state, breadth, conviction, leadership, trendAvg, momentumAvg);
+        List<String> topAssets = buildTopAssets(
+            trends,
+            momentum,
+            movers
+        );
+
+        List<String> tags = buildTags(
+            state,
+            breadth,
+            conviction,
+            leadership,
+            trendAvg,
+            momentumAvg
+        );
 
         int score = 0;
+
         score += Math.min(35, (int) Math.round(trendAvg * 20));
         score += Math.min(25, (int) Math.round(momentumAvg * 30));
         score += Math.min(20, moverCount * 5);
-        score += Math.min(20, (int) Math.round(regimeConfidence * 20));
+        score += Math.min(
+            20,
+            (int) Math.round(regimeConfidence * 20)
+        );
 
         score = Math.max(0, Math.min(100, score));
 
@@ -74,14 +133,28 @@ public class SocialPulseService {
             trendAvg > 0.0 ||
             momentumAvg > 0.0 ||
             moverCount > 0 ||
-            regimeConfidence > 0.0 ||
-            !topAssets.isEmpty();
+            regimeConfidence > 0.0;
 
         if (hasAnySignal) {
             score = Math.max(score, 12);
         }
 
-        String summary = buildSummary(state, breadth, conviction, leadership, topAssets, score);
+        String summary = buildSummary(
+            state,
+            breadth,
+            conviction,
+            leadership,
+            topAssets,
+            score
+        );
+
+        summary = appendCoverage(
+            summary,
+            trends.size(),
+            trendRows.size(),
+            momentum.size(),
+            momentumRows.size()
+        );
 
         return new SocialPulseResult(
             state,
@@ -94,6 +167,7 @@ public class SocialPulseService {
             tags
         );
     }
+
 
     private String deriveState(String regimeState, double trendAvg, double momentumAvg, int moverCount) {
         if ("bullish".equalsIgnoreCase(regimeState) && (trendAvg > 0.6 || momentumAvg > 0.4)) {
@@ -123,6 +197,7 @@ public class SocialPulseService {
         return "low";
     }
 
+    
     private String deriveLeadership(
         List<TrendService.TrendRow> trends,
         List<MomentumService.MomentumRow> momentum
@@ -133,20 +208,37 @@ public class SocialPulseService {
             .toList();
 
         List<Double> momentumScores = momentum.stream()
-            .filter(m -> !"insufficient-history".equalsIgnoreCase(m.source()))
             .map(m -> Math.abs(m.score().doubleValue()))
             .sorted(Comparator.reverseOrder())
             .toList();
 
-        double topTrend = trendScores.isEmpty() ? 0.0 : trendScores.get(0);
-        double secondTrend = trendScores.size() > 1 ? trendScores.get(1) : 0.0;
+        double topTrend = trendScores.isEmpty()
+            ? 0.0
+            : trendScores.get(0);
 
-        double topMomentum = momentumScores.isEmpty() ? 0.0 : momentumScores.get(0);
-        double secondMomentum = momentumScores.size() > 1 ? momentumScores.get(1) : 0.0;
+        double secondTrend = trendScores.size() > 1
+            ? trendScores.get(1)
+            : 0.0;
+
+        double topMomentum = momentumScores.isEmpty()
+            ? 0.0
+            : momentumScores.get(0);
+
+        double secondMomentum = momentumScores.size() > 1
+            ? momentumScores.get(1)
+            : 0.0;
 
         boolean concentrated =
-            (topTrend > 0.0 && secondTrend > 0.0 && topTrend >= secondTrend * 1.8) ||
-            (topMomentum > 0.0 && secondMomentum > 0.0 && topMomentum >= secondMomentum * 1.8);
+            (
+                topTrend > 0.0 &&
+                secondTrend > 0.0 &&
+                topTrend >= secondTrend * 1.8
+            ) ||
+            (
+                topMomentum > 0.0 &&
+                secondMomentum > 0.0 &&
+                topMomentum >= secondMomentum * 1.8
+            );
 
         boolean distributed =
             trendScores.size() >= 3 &&
@@ -157,9 +249,11 @@ public class SocialPulseService {
 
         if (concentrated) return "concentrated";
         if (distributed) return "distributed";
+
         return "mixed";
     }
 
+    
     private List<String> buildTopAssets(
         List<TrendService.TrendRow> trends,
         List<MomentumService.MomentumRow> momentum,
@@ -168,28 +262,47 @@ public class SocialPulseService {
         LinkedHashSet<String> out = new LinkedHashSet<>();
 
         trends.stream()
-            .sorted((a, b) -> Double.compare(Math.abs(b.score().doubleValue()), Math.abs(a.score().doubleValue())))
-            .limit(2)
-            .map(TrendService.TrendRow::symbol)
-            .forEach(out::add);
-
-        momentum.stream()
-            .filter(m -> !"insufficient-history".equalsIgnoreCase(m.source()))
-            .sorted((a, b) -> Double.compare(Math.abs(b.score().doubleValue()), Math.abs(a.score().doubleValue())))
-            .limit(2)
-            .map(MomentumService.MomentumRow::symbol)
-            .forEach(out::add);
-
-        Stream.concat(
-                movers.gainers() == null ? Stream.empty() : movers.gainers().stream(),
-                movers.losers() == null ? Stream.empty() : movers.losers().stream()
+            .filter(t -> t.score().signum() != 0)
+            .sorted(
+                Comparator.comparing(
+                    (TrendService.TrendRow t) -> t.score().abs()
+                ).reversed()
             )
             .limit(2)
             .map(TrendService.TrendRow::symbol)
             .forEach(out::add);
 
-        return out.stream().limit(5).collect(Collectors.toList());
+        momentum.stream()
+            .filter(m -> m.score().signum() != 0)
+            .sorted(
+                Comparator.comparing(
+                    (MomentumService.MomentumRow m) -> m.score().abs()
+                ).reversed()
+            )
+            .limit(2)
+            .map(MomentumService.MomentumRow::symbol)
+            .forEach(out::add);
+
+        Stream.concat(
+                movers.gainers() == null
+                    ? Stream.empty()
+                    : movers.gainers().stream(),
+                movers.losers() == null
+                    ? Stream.empty()
+                    : movers.losers().stream()
+            )
+            .filter(t -> VALID_SOURCE.equalsIgnoreCase(t.source()))
+            .filter(t -> t.changePct() != null)
+            .filter(t -> t.changePct().signum() != 0)
+            .limit(2)
+            .map(TrendService.TrendRow::symbol)
+            .forEach(out::add);
+
+        return out.stream()
+            .limit(5)
+            .toList();
     }
+
 
     private List<String> buildTags(
         String state,
@@ -224,6 +337,7 @@ public class SocialPulseService {
         return tags.stream().distinct().limit(5).collect(Collectors.toList());
     }
 
+    
     private String buildSummary(
         String state,
         String breadth,
@@ -232,36 +346,79 @@ public class SocialPulseService {
         List<String> topAssets,
         int score
     ) {
-        String assets = topAssets.isEmpty() ? "core assets" : String.join(", ", topAssets);
+        if (score == 0) {
+            return "No measurable market pulse was detected "
+                + "among the evaluated symbols. Pulse score 0.";
+        }
 
-        String breadthText = switch (breadth.toLowerCase()) {
+        String assets = topAssets.isEmpty()
+            ? "the evaluated assets"
+            : String.join(", ", topAssets);
+
+        String breadthText = switch (breadth.toLowerCase(Locale.ROOT)) {
             case "broad" -> "broad participation";
             case "selective" -> "selective participation";
             default -> "low participation";
         };
 
-        String convictionText = switch (conviction.toLowerCase()) {
+        String convictionText = switch (
+            conviction.toLowerCase(Locale.ROOT)
+        ) {
             case "strong" -> "strong conviction";
             case "moderate" -> "moderate conviction";
             default -> "low conviction";
         };
 
-        String leadershipText = switch (leadership.toLowerCase()) {
+        String leadershipText = switch (
+            leadership.toLowerCase(Locale.ROOT)
+        ) {
             case "concentrated" -> "concentrated leadership";
             case "distributed" -> "distributed leadership";
             default -> "mixed leadership";
         };
 
-        return switch (state.toLowerCase()) {
+        String prefix = switch (
+            state.toLowerCase(Locale.ROOT)
+        ) {
             case "bullish" ->
-                "Attention is clustering around " + assets + ", with " + breadthText + ", " + convictionText + ", and " + leadershipText + ". Pulse score " + score + ".";
+                "Market activity shows a bullish bias around ";
             case "bearish" ->
-                "Attention is turning defensive around " + assets + ", with " + breadthText + ", " + convictionText + ", and " + leadershipText + ". Pulse score " + score + ".";
+                "Market activity shows a bearish bias around ";
             case "mixed" ->
-                "Attention is mixed across " + assets + ", with " + breadthText + ", " + convictionText + ", and " + leadershipText + ". Pulse score " + score + ".";
+                "Market activity is mixed across ";
             default ->
-                "Attention remains neutral around " + assets + ", with " + breadthText + ", " + convictionText + ", and " + leadershipText + ". Pulse score " + score + ".";
+                "Market activity remains neutral around ";
         };
+
+        return prefix + assets
+            + ", with " + breadthText
+            + ", " + convictionText
+            + ", and " + leadershipText
+            + ". Pulse score " + score + ".";
+    }
+
+    private String appendCoverage(
+        String summary,
+        int validTrends,
+        int totalTrends,
+        int validMomentum,
+        int totalMomentum
+    ) {
+        if (
+            validTrends == totalTrends &&
+            validMomentum == totalMomentum &&
+            validTrends > 0 &&
+            validMomentum > 0
+        ) {
+            return summary;
+        }
+
+        return summary
+            + " Valid history coverage: trends "
+            + validTrends + "/" + totalTrends
+            + ", momentum "
+            + validMomentum + "/" + totalMomentum
+            + ".";
     }
 
     public record SocialPulseResult(
