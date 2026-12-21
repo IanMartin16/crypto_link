@@ -82,29 +82,47 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     }
 
     String apiKey = request.getHeader("x-api-key");
-    ApiKeyStore.Plan plan = null;
 
-    // 1) SSE por token si no viene header
-    if ((apiKey == null || apiKey.isBlank()) && path.startsWith("/v1/stream/")) {
-      String token = request.getParameter("token");
-      var ctx = sseTokenService.resolve(token);
-      if (ctx != null) {
-        apiKey = ctx.apiKey;
-        plan = ctx.plan;
-      }
+    // 1. Resolve credential from SSE token
+
+    if ((apiKey == null || apiKey.isBlank())
+            && path.startsWith("/v1/stream/")) {
+
+        String token = request.getParameter("token");
+
+        var ctx = sseTokenService.resolve(token);
+
+        if (ctx != null) {
+            apiKey = ctx.apiKey;
+        }
     }
 
-    // 2) Si NO venía de token, resuelve plan desde DB
-    if (plan == null) {
-      var planOpt = store.resolvePlan(apiKey);
-      if (planOpt.isEmpty()) {
+    // 2. Always validate current credential state
+
+    var planOpt = store.resolvePlan(apiKey);
+
+    if (planOpt.isEmpty()) {
+
         metrics.incDenied("invalid_or_missing_key");
-        writeJson(request, response, 401, "{\"ok\":false,\"error\":\"Invalid or missing x-api-key\"}");
-        log.warn("Denied request: missing/invalid credentials path={}", request.getRequestURI());
+
+        writeJson(
+                request,
+                response,
+                401,
+                "Invalid or missing x-api-key"
+        );
+
+        log.warn(
+                "Denied request: missing/invalid credentials path={}",
+                request.getRequestURI()
+        );
+
         return;
-      }
-      plan = planOpt.get();
     }
+
+    ApiKeyStore.Plan plan = planOpt.get();
+
+    apiKey = apiKey.trim();
 
     // 3) Rate limit + headers "pro"
     //    (asume que RateLimiter.check regresa un objeto con allowed/limit/remaining/resetEpochSec/used)
@@ -122,7 +140,7 @@ public class ApiKeyFilter extends OncePerRequestFilter {
       response.setHeader("Retry-After", String.valueOf(retryAfter));
 
       metrics.incDenied("rate_limit");
-      writeJson(request,response, 429, "{\"ok\":false,\"error\":\"Rate limit exceeded\"}");
+      writeJson(request, response, 429, "Rate limit exceeded");
       log.warn("Rate limit exceeded path={} plan={} apiKey={}", request.getRequestURI(), plan.name(), safeKey(apiKey));
       return;
     }

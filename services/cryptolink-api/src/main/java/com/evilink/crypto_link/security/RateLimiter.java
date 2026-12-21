@@ -3,48 +3,97 @@ package com.evilink.crypto_link.security;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.LongAdder;
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.UUID;
 
 @Component
 public class RateLimiter {
 
-  private static class Bucket {
-    final long window;     // epochMinute
-    final LongAdder count = new LongAdder();
-    Bucket(long window) { this.window = window; }
-  }
+    private final FixedWindowCounter counter;
 
-  public record Decision(boolean allowed, int used, int limit, long resetEpochSec) {
-    public int remaining() { return Math.max(0, limit - used); }
-  }
+    public RateLimiter() {
+        this(new FixedWindowCounter());
+    }
 
-  private final ConcurrentHashMap<String, Bucket> buckets = new ConcurrentHashMap<>();
+    // Constructor for unit testing
+    RateLimiter(FixedWindowCounter counter) {
+        this.counter = Objects.requireNonNull(counter);
+    }
 
-  public Decision check(String apiKey, int limitPerMinute) {
-    long nowSec = System.currentTimeMillis() / 1000;
-    long epochMinute = nowSec / 60;
-    long reset = (epochMinute + 1) * 60; // siguiente minuto
+    public record Decision(
+            boolean allowed,
+            int used,
+            int limit,
+            long resetEpochSec
+    ) {
 
-    String key = apiKey + ":" + epochMinute;
-    Bucket b = buckets.computeIfAbsent(key, k -> new Bucket(epochMinute));
+        public int remaining() {
+            return Math.max(0, limit - used);
+        }
+    }
 
-    b.count.increment();
-    int used = (int) b.count.sum();
+    // Legacy compatibility
+    public Decision check(
+            String apiKey,
+            int limitPerMinute) {
 
-    boolean allowed = used <= limitPerMinute;
-    return new Decision(allowed, used, limitPerMinute, reset);
-  }
+        if (apiKey == null || apiKey.isBlank()) {
+            throw new IllegalArgumentException(
+                    "API key is required"
+            );
+        }
 
-  @Scheduled(fixedRateString = "${cryptolink.ratelimit.cleanup-ms:60000}")
-  public void cleanup() {
-    long epochMinute = (System.currentTimeMillis() / 1000) / 60;
-    long keepFrom = epochMinute - 3;
-    buckets.keySet().removeIf(k -> {
-      int idx = k.lastIndexOf(':');
-      if (idx < 0) return true;
-      long w = Long.parseLong(k.substring(idx + 1));
-      return w < keepFrom;
-    });
-  }
+        String normalizedKey = apiKey.trim();
+
+        String fingerprint = HexFormat.of()
+                .formatHex(ApiKeyHasher.hash(normalizedKey));
+
+        return acquire(
+                "legacy:" + fingerprint,
+                limitPerMinute
+        );
+    }
+
+    // Consumer-based rate limiting
+    public Decision checkConsumer(
+            UUID consumerId,
+            int limitPerMinute) {
+
+        if (consumerId == null) {
+            throw new IllegalArgumentException(
+                    "Consumer ID is required"
+            );
+        }
+
+        return acquire(
+                "consumer:" + consumerId,
+                limitPerMinute
+        );
+    }
+
+    private Decision acquire(
+            String subject,
+            int limitPerMinute) {
+
+        var result = counter.acquire(
+                subject,
+                limitPerMinute
+        );
+
+        return new Decision(
+                result.allowed(),
+                result.used(),
+                result.limit(),
+                result.resetAtEpochSecond()
+        );
+    }
+
+    @Scheduled(
+        fixedRateString =
+            "${cryptolink.ratelimit.cleanup-ms:60000}"
+    )
+    public void cleanup() {
+        counter.cleanup();
+    }
 }

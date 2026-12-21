@@ -2,6 +2,7 @@ package com.evilink.crypto_link.controller;
 
 import com.stripe.Stripe;
 import com.stripe.model.checkout.Session;
+import com.evilink.crypto_link.service.StripeBillingPolicy;
 import com.stripe.param.checkout.SessionCreateParams;
 import com.evilink.crypto_link.persistence.FulfillmentRepository;
 import org.springframework.beans.factory.annotation.Value;
@@ -42,6 +43,9 @@ public class BillingController {
 
   @Value("${app.landing-url:}")
   private String landingUrl;
+
+  @Value("${cryptolink.stripe.mode:}")
+  private String stripeMode;
 
   public record CheckoutReq(String email) {}
 
@@ -154,19 +158,21 @@ public class BillingController {
   }
 
   private void ensureStripeConfigured() {
-    if (stripeSecret == null || stripeSecret.isBlank()) {
-      throw new ResponseStatusException(
-        HttpStatus.INTERNAL_SERVER_ERROR,
-        "Stripe not configured"
-      );
-    }
 
-    if (!stripeSecret.startsWith("sk_")) {
-      throw new ResponseStatusException(
-        HttpStatus.INTERNAL_SERVER_ERROR,
-        "Stripe secret-key must start with sk_"
-      );
-    }
+      try {
+
+          StripeBillingPolicy.requireApiKeyMode(
+              stripeMode,
+              stripeSecret
+          );
+
+      } catch (IllegalStateException ex) {
+
+          throw new ResponseStatusException(
+              HttpStatus.INTERNAL_SERVER_ERROR,
+              "Stripe environment configuration error"
+          );
+      }
   }
 
   public record PortalReq(String apiKey) {}

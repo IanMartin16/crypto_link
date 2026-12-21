@@ -1,6 +1,7 @@
 package com.evilink.crypto_link.controller;
 
 import com.evilink.crypto_link.service.StripeFulfillmentService;
+import com.evilink.crypto_link.service.StripeBillingPolicy;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import io.swagger.v3.oas.annotations.Hidden;
@@ -36,6 +37,9 @@ public class StripeWebhookController {
 
   @Value("${stripe.webhook-secret:}")
   private String webhookSecret;
+
+  @Value("${cryptolink.stripe.mode:}")
+  private String stripeMode;
 
   private final StripeFulfillmentService fulfill;
 
@@ -197,12 +201,46 @@ public class StripeWebhookController {
     String objectId = extractObjectId(root);
 
     try {
+
+    var liveMode = root.get("livemode");
+
+        if (liveMode == null
+                || !liveMode.isJsonPrimitive()
+                || !liveMode.getAsJsonPrimitive().isBoolean()) {
+
+            return ResponseEntity.badRequest().body(
+                Map.of(
+                    "ok", false,
+                    "error", "Missing or invalid Stripe environment"
+                )
+            );
+        }
+
+        if (liveMode.getAsBoolean()
+               != StripeBillingPolicy.expectedLive(stripeMode)) {
+
+        log.warn(
+            "Stripe webhook environment mismatch eventId={}",
+            eventId
+        );
+
+        return ResponseEntity.badRequest().body(
+            Map.of(
+                "ok", false,
+                "error", "Stripe environment mismatch"
+            )
+        );
+    }
+
       return switch (eventType) {
 
-        case "checkout.session.completed" ->
+        case "checkout.session.completed",
+             "checkout.session.async_payment_succeeded" ->
+
             processCheckoutCompleted(
                 eventId,
-                objectId
+                objectId,
+                eventType
             );
 
         case "customer.subscription.updated" ->
@@ -260,7 +298,8 @@ public class StripeWebhookController {
   private ResponseEntity<Map<String, Object>>
   processCheckoutCompleted(
       String eventId,
-      String sessionId
+      String sessionId,
+      String eventType
   ) throws Exception {
 
     if (isBlank(sessionId)) {
@@ -281,7 +320,9 @@ public class StripeWebhookController {
     boolean processed =
         fulfill.processCheckoutCompleted(
             eventId,
-            sessionId
+            sessionId,
+            "checkout.session.async_payment_succeeded"
+                .equals(eventType)
         );
 
     if (!processed) {

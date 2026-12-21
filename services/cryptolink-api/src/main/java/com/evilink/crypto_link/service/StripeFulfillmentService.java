@@ -14,11 +14,9 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
-import java.security.SecureRandom;
 import java.time.OffsetDateTime;
 import java.time.Instant;
 import java.time.ZoneOffset;
-import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -27,6 +25,12 @@ import java.util.Set;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.evilink.crypto_link.security.ApiKeyStore;
+import com.evilink.crypto_link.security.CredentialLifecycleService;
+import com.evilink.crypto_link.security.CredentialLifecycleService.IssuedCredential;
+import com.stripe.net.RequestOptions;
+
+import java.util.Optional;
 
 @Service
 public class StripeFulfillmentService {
@@ -42,8 +46,7 @@ public class StripeFulfillmentService {
   private final SmtpEmailService email;
   private final FulfillmentRepository fulfillRepo;
   private final TransactionTemplate transactionTemplate;
-
-  private final SecureRandom secureRandom = new SecureRandom();
+  private final CredentialLifecycleService credentialLifecycleService;
 
   @Value("${cryptolink.stripe.secret-key:}")
   private String stripeSecretKey;
@@ -57,30 +60,40 @@ public class StripeFulfillmentService {
   @Value("${cryptolink.stripe.price.pro:}")
   private String pricePro;
 
+  @Value("${cryptolink.stripe.mode:}")
+  private String stripeMode;
+
   public StripeFulfillmentService(
       JdbcTemplate jdbc,
       ApiKeyRepository apiKeys,
       SmtpEmailService email,
       FulfillmentRepository fulfillRepo,
-      PlatformTransactionManager transactionManager
+      PlatformTransactionManager transactionManager,
+      CredentialLifecycleService credentialLifecycleService
   ) {
     this.jdbc = jdbc;
     this.apiKeys = apiKeys;
     this.email = email;
     this.fulfillRepo = fulfillRepo;
     this.transactionTemplate = new TransactionTemplate(transactionManager);
+    this.credentialLifecycleService = credentialLifecycleService;
   }
 
   public boolean processCheckoutCompleted(
-    String eventId,
-    String sessionId
-) throws Exception {
+      String eventId,
+      String sessionId,
+      boolean asyncPaymentSucceeded
+  ) throws Exception {
 
   if (isBlank(eventId) || isBlank(sessionId)) {
-    log.warn(
-        "Stripe fulfillment rejected: missing eventId/sessionId"
-    );
-    return false;
+      log.warn(
+          "Stripe fulfillment rejected: missing eventId/sessionId"
+      );
+      return processCheckoutCompleted(
+          eventId,
+          sessionId,
+          false
+      );
   }
 
   /*
@@ -93,6 +106,22 @@ public class StripeFulfillmentService {
   String customerId = session.getCustomer();
   String emailTo = normalizeEmail(extractEmail(session));
 
+  if (isBlank(session.getMode())) {
+      throw new IllegalStateException(
+          "Stripe checkout mode is missing"
+      );
+  }
+
+  if (!"subscription".equals(session.getMode())) {
+
+      recordIgnoredEvent(
+          eventId,
+          "IGNORED_NON_SUBSCRIPTION"
+      );
+
+      return true;
+  }
+
   if (isBlank(subscriptionId)) {
     log.warn(
         "Stripe fulfillment rejected: missing subscriptionId eventId={} sessionId={}",
@@ -102,8 +131,11 @@ public class StripeFulfillmentService {
     return false;
   }
 
+  Subscription subscription =
+      retrieveSubscriptionExpanded(subscriptionId);
+
   SubscriptionResolution resolution =
-      resolveCryptoLinkSubscription(subscriptionId);
+      resolveCryptoLinkSubscription(subscription);
 
   /*
    * El evento es auténtico, pero pertenece a otro producto
@@ -129,6 +161,51 @@ public class StripeFulfillmentService {
     return true;
   }
 
+  if (isBlank(customerId)
+          || !customerId.equals(subscription.getCustomer())) {
+
+      throw new IllegalStateException(
+          "Stripe customer association mismatch"
+      );
+  }
+
+  StripeBillingPolicy.Decision decision =
+      StripeBillingPolicy.evaluateCheckout(
+          session.getStatus(),
+          session.getPaymentStatus(),
+          subscription.getStatus(),
+          asyncPaymentSucceeded
+      );
+
+  if (decision == StripeBillingPolicy.Decision.WAIT_PAYMENT) {
+
+      log.info(
+          "Stripe checkout awaiting payment "
+              + "eventId={} sessionId={}",
+          eventId,
+          sessionId
+      );
+
+      return true;
+  }
+
+  if (decision == StripeBillingPolicy.Decision.REVIEW_REQUIRED) {
+
+      recordIgnoredEvent(
+          eventId,
+          "COMPLETED_PAYMENT_REVIEW"
+      );
+
+      log.warn(
+          "Stripe checkout requires commercial review "
+              + "eventId={} subscriptionId={}",
+          eventId,
+          subscriptionId
+      );
+
+      return true;
+  }
+
   if (isBlank(emailTo)) {
     throw new IllegalStateException(
         "Stripe fulfillment: missing customer email"
@@ -137,130 +214,124 @@ public class StripeFulfillmentService {
 
   validatePlan(resolution.plan());
 
-  /*
-   * Solo esta parte utiliza una transacción.
-   * No contiene llamadas a Stripe ni al proveedor de correo.
-   */
-  PersistResult persisted =
-      transactionTemplate.execute(status -> {
+  if (isBlank(customerId)) {
+      throw new IllegalStateException(
+          "Stripe fulfillment: missing customer ID"
+      );
+  }
 
-        var existing =
-            fulfillRepo.findBySubscriptionId(
-                subscriptionId
-            );
+  Optional<IssuedCredential> persisted =
+      transactionTemplate.execute(tx -> {
 
-        if (existing.isPresent()) {
-          if (reserveEvent(eventId)) {
-            markEventCompleted(
-                eventId,
-                "DUPLICATE_SUBSCRIPTION"
-            );
+          // 1. Subscription-level idempotency
+
+          var existing = fulfillRepo.findBySubscriptionId(
+              subscriptionId
+          );
+
+          if (existing.isPresent()) {
+
+              if (reserveEvent(eventId)) {
+
+                  markEventCompleted(
+                      eventId,
+                      "COMPLETED"
+                  );
+              }
+
+              return Optional.<IssuedCredential>empty();
           }
 
-          return new PersistResult(
-              existing.get().apiKey(),
-              false
-          );
-        }
+          // 2. Event-level idempotency
 
-        /*
-         * Puede bloquear momentáneamente si el mismo evento
-         * está siendo procesado en paralelo. Después del conflicto
-         * volvemos a buscar el fulfillment.
-         */
-        if (!reserveEvent(eventId)) {
-          var existingAfterDuplicateEvent =
-              fulfillRepo.findBySubscriptionId(
-                  subscriptionId
+          if (!reserveEvent(eventId)) {
+
+              var duplicate =
+                  fulfillRepo.findBySubscriptionId(
+                      subscriptionId
+                  );
+
+              if (duplicate.isPresent()) {
+                  return Optional.<IssuedCredential>empty();
+              }
+
+              throw new IllegalStateException(
+                  "Stripe event already processed "
+                      + "without matching fulfillment: "
+                      + eventId
+              );
+          }
+
+          // 3. Consumer and credential provisioning
+
+          ApiKeyStore.Plan plan =
+              ApiKeyStore.Plan.valueOf(
+                  resolution.plan()
               );
 
-          if (existingAfterDuplicateEvent.isPresent()) {
-            return new PersistResult(
-                existingAfterDuplicateEvent.get().apiKey(),
-                false
-            );
+          IssuedCredential issued =
+              credentialLifecycleService.createExternal(
+                  plan,
+                  null
+              );
+
+          // 4. Associate commercial subscription
+
+          boolean fulfillmentInserted =
+              fulfillRepo.insertStripeFulfillment(
+                  emailTo,
+                  plan.name(),
+                  issued.consumerId(),
+                  issued.credentialId(),
+                  eventId,
+                  sessionId,
+                  customerId,
+                  subscriptionId,
+                  resolution.priceId(),
+                  resolution.productId(),
+                  resolution.subscriptionStatus()
+              );
+
+          if (!fulfillmentInserted) {
+
+              throw new IllegalStateException(
+                  "Could not associate Stripe fulfillment "
+                      + "with consumer: "
+                      + issued.consumerId()
+              );
           }
 
-          throw new IllegalStateException(
-              "Stripe event already reserved without fulfillment: "
-                  + eventId
+          // 5. Finalize event
+
+          markEventCompleted(
+              eventId,
+              "COMPLETED"
           );
-        }
 
-        String generatedApiKey = genKey();
-
-        int insertedKey = apiKeys.insertKey(
-            generatedApiKey,
-            resolution.plan(),
-            "ACTIVE",
-            null
-        );
-
-        if (insertedKey != 1) {
-          throw new IllegalStateException(
-              "Stripe fulfillment: API key could not be inserted"
-          );
-        }
-
-        boolean fulfillmentInserted =
-            fulfillRepo.insertIfAbsent(
-                emailTo,
-                resolution.plan(),
-                generatedApiKey,
-                "stripe",
-                eventId,
-                sessionId,
-                customerId,
-                subscriptionId,
-                resolution.priceId(),
-                resolution.productId(),
-                resolution.subscriptionStatus()
-            );
-
-        if (!fulfillmentInserted) {
-          /*
-           * La excepción revierte también la key recién creada
-           * y evita dejar una key huérfana.
-           */
-          throw new IllegalStateException(
-              "Stripe fulfillment already exists for subscription: "
-                  + subscriptionId
-          );
-        }
-
-        markEventCompleted(
-            eventId,
-            "COMPLETED"
-        );
-
-        return new PersistResult(
-            generatedApiKey,
-            true
-        );
+          return Optional.of(issued);
       });
 
   if (persisted == null) {
-    throw new IllegalStateException(
-        "Stripe fulfillment transaction returned no result"
-    );
+      throw new IllegalStateException(
+          "Stripe fulfillment transaction returned no result"
+      );
   }
 
-  if (!persisted.created()) {
-    log.info(
-        "Stripe fulfillment already processed eventId={} subscriptionId={} apiKey={}",
-        eventId,
-        subscriptionId,
-        mask(persisted.apiKey())
-    );
+  if (persisted.isEmpty()) {
 
-    return true;
+      log.info(
+          "Stripe fulfillment already processed "
+              + "eventId={} subscriptionId={}",
+          eventId,
+          subscriptionId
+      );
+
+      return true;
   }
 
-  /*
-   * Aquí la transacción ya terminó y la key ya es visible
-   * para otros eventos como subscription.updated.
-   */
-  String apiKey = persisted.apiKey();
+  IssuedCredential issued = persisted.orElseThrow();
+
+  String apiKey = issued.apiKey();
 
   try {
     email.sendApiKey(
@@ -314,260 +385,285 @@ public class StripeFulfillmentService {
 }
 
   public boolean processSubscriptionUpdated(
-    String eventId,
-    String subscriptionId
-) throws Exception {
+      String eventId,
+      String subscriptionId
+  ) throws Exception {
 
-  if (isBlank(eventId) || isBlank(subscriptionId)) {
-    log.warn(
-        "Stripe subscription update rejected: missing eventId/subscriptionId"
-    );
-    return false;
-  }
-
-  /*
-   * Stripe se consulta fuera de la transacción JDBC.
-   */
-  Subscription subscription =
-      retrieveSubscriptionExpanded(subscriptionId);
-
-  SubscriptionResolution resolution =
-      resolveCryptoLinkSubscription(subscription);
-
-  if (resolution == null) {
-    transactionTemplate.executeWithoutResult(tx -> {
-      if (reserveEvent(eventId)) {
-        markEventCompleted(
-            eventId,
-            "IGNORED_WRONG_PRODUCT"
-        );
-      }
-    });
-
-    return true;
-  }
-
-  var fulfillment =
-      fulfillRepo.findBySubscriptionId(subscriptionId);
-
-  if (fulfillment.isEmpty()) {
-    throw new IllegalStateException(
-        "No fulfillment found for subscription "
-            + subscriptionId
-    );
-  }
-
-  String subscriptionStatus =
-      subscription.getStatus();
-
-  boolean cancelAtPeriodEnd =
-      Boolean.TRUE.equals(
-          subscription.getCancelAtPeriodEnd()
+    if (isBlank(eventId) || isBlank(subscriptionId)) {
+      log.warn(
+          "Stripe subscription update rejected: missing eventId/subscriptionId"
       );
+      return false;
+    }
 
-  OffsetDateTime stripeCancelAt =
-      fromEpoch(subscription.getCancelAt());
+     /*
+     * Stripe se consulta fuera de la transacción JDBC.
+     */
+    Subscription subscription =
+        retrieveSubscriptionExpanded(subscriptionId);
 
-  OffsetDateTime currentPeriodEnd =
-      resolveCurrentPeriodEnd(subscription);
+    SubscriptionResolution resolution =
+        resolveCryptoLinkSubscription(subscription);
 
-  /*
-   * En tu versión de Stripe puede llegar cancel_at con
-   * cancel_at_period_end=false.
-   */
-  boolean cancellationScheduled =
-      cancelAtPeriodEnd || stripeCancelAt != null;
+    if (resolution == null) {
+      transactionTemplate.executeWithoutResult(tx -> {
+        if (reserveEvent(eventId)) {
+          markEventCompleted(
+              eventId,
+              "IGNORED_WRONG_PRODUCT"
+          );
+        }
+      });
 
-  boolean shouldRemainActive =
-      isActiveSubscriptionStatus(
-          subscriptionStatus
-      );
+      return true;
+    }
 
-  Boolean processed =
-      transactionTemplate.execute(tx -> {
+    String subscriptionStatus =
+        subscription.getStatus();
 
-        /*
-         * Única reserva del evento.
-         */
-        if (!reserveEvent(eventId)) {
-          return false;
+        if (isBlank(subscriptionStatus)) {
+            throw new IllegalStateException(
+                "Stripe subscription status is missing"
+            );
         }
 
-        int updated =
-            fulfillRepo.updateSubscriptionState(
-                subscriptionId,
-                subscriptionStatus,
-                cancelAtPeriodEnd,
-                cancellationScheduled,
-                currentPeriodEnd,
-                stripeCancelAt,
-                shouldRemainActive
-                    ? null
-                    : OffsetDateTime.now(
-                        ZoneOffset.UTC
-                    )
-            );
+    boolean cancelAtPeriodEnd =
+        Boolean.TRUE.equals(
+            subscription.getCancelAtPeriodEnd()
+        );
 
-        if (updated != 1) {
+    OffsetDateTime stripeCancelAt =
+        fromEpoch(subscription.getCancelAt());
+
+    OffsetDateTime currentPeriodEnd =
+        resolveCurrentPeriodEnd(subscription);
+
+    /*
+     * En tu versión de Stripe puede llegar cancel_at con
+     * cancel_at_period_end=false.
+     */
+    boolean cancellationScheduled =
+        cancelAtPeriodEnd || stripeCancelAt != null;
+
+    boolean shouldRemainActive =
+        isActiveSubscriptionStatus(
+            subscriptionStatus
+        );
+
+    Boolean processed = transactionTemplate.execute(tx -> {
+
+      if (!reserveEvent(eventId)) {
+          return false;
+      }
+
+      int updated = fulfillRepo.updateSubscriptionState(
+          subscriptionId,
+          subscriptionStatus,
+          cancelAtPeriodEnd,
+          cancellationScheduled,
+          currentPeriodEnd,
+          stripeCancelAt,
+          shouldRemainActive
+              ? null
+              : OffsetDateTime.now(ZoneOffset.UTC)
+      );
+
+      if (updated != 1) {
           throw new IllegalStateException(
               "Subscription state update affected "
                   + updated
                   + " rows for "
                   + subscriptionId
           );
-        }
+      }
 
-        if (!shouldRemainActive) {
-          int deactivated =
-              apiKeys.deactivate(
-                  fulfillment.get().apiKey()
-              );
+      String eventStatus = "COMPLETED";
 
-          log.info(
-              "Stripe API key deactivation subscriptionId={} affectedRows={}",
-              subscriptionId,
-              deactivated
+      if (!shouldRemainActive) {
+          eventStatus = deactivateBillingCredential(
+              subscriptionId
           );
-        }
+      }
 
-        markEventCompleted(
-            eventId,
-            "COMPLETED"
-        );
+      markEventCompleted(eventId, eventStatus);
 
-        return true;
-      });
-
-  if (!Boolean.TRUE.equals(processed)) {
-    log.info(
-        "Stripe subscription update duplicate ignored eventId={} subscriptionId={}",
-        eventId,
-        subscriptionId
-    );
-
-    return true;
-  }
-
-  log.info(
-      "Stripe subscription updated eventId={} subscriptionId={} status={} cancelAtPeriodEnd={} stripeCancelAt={} currentPeriodEnd={} cancellationScheduled={} active={}",
-      eventId,
-      subscriptionId,
-      subscriptionStatus,
-      cancelAtPeriodEnd,
-      stripeCancelAt,
-      currentPeriodEnd,
-      cancellationScheduled,
-      shouldRemainActive
-  );
-
-  return true;
-}
-
-  public boolean processSubscriptionDeleted(
-    String eventId,
-    String subscriptionId
-  ) throws Exception {
-
-  if (isBlank(eventId) || isBlank(subscriptionId)) {
-    log.warn(
-        "Stripe subscription deletion rejected: missing eventId/subscriptionId"
-    );
-    return false;
-  }
-
-  Subscription subscription =
-      retrieveSubscriptionExpanded(subscriptionId);
-
-  SubscriptionResolution resolution =
-      resolveCryptoLinkSubscription(subscription);
-
-  if (resolution == null) {
-    recordIgnoredEvent(eventId, "IGNORED_WRONG_PRODUCT");
-    return true;
-  }
-
-  var fulfillment =
-      fulfillRepo.findBySubscriptionId(subscriptionId);
-
-  if (fulfillment.isEmpty()) {
-    throw new IllegalStateException(
-        "No fulfillment found for deleted subscription "
-            + subscriptionId
-    );
-  }
-
-  if (!reserveEvent(eventId)) {
-    log.info(
-        "Stripe subscription deletion duplicate ignored eventId={}",
-        eventId
-    );
-    return true;
-  }
-
-  OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-
-  transactionTemplate.executeWithoutResult(tx -> {
-
-  fulfillRepo.updateSubscriptionState(
-      subscriptionId,
-      "canceled",
-      false,
-      false,
-      fromEpoch(subscription.getCurrentPeriodEnd()),
-      fromEpoch(subscription.getCancelAt()),
-      now
-  );
-
-  apiKeys.deactivate(fulfillment.get().apiKey());
-
-  markEventCompleted(eventId, "COMPLETED");
+      return true;
   });
 
-  log.info(
-      "Stripe subscription deleted eventId={} subscriptionId={} apiKey={}",
-      eventId,
-      subscriptionId,
-      mask(fulfillment.get().apiKey())
+    if (!Boolean.TRUE.equals(processed)) {
+      log.info(
+          "Stripe subscription update duplicate ignored eventId={} subscriptionId={}",
+          eventId,
+          subscriptionId
+      );
+
+      return true;
+    }
+
+    log.info(
+        "Stripe subscription updated eventId={} subscriptionId={} status={} cancelAtPeriodEnd={} stripeCancelAt={} currentPeriodEnd={} cancellationScheduled={} active={}",
+        eventId,
+        subscriptionId,
+        subscriptionStatus,
+        cancelAtPeriodEnd,
+        stripeCancelAt,
+        currentPeriodEnd,
+        cancellationScheduled,
+        shouldRemainActive
     );
 
     return true;
+  }
+
+  public boolean processSubscriptionDeleted(
+      String eventId,
+      String subscriptionId
+  ) throws Exception {
+
+      if (isBlank(eventId) || isBlank(subscriptionId)) {
+          log.warn(
+              "Stripe subscription deletion rejected: "
+                  + "missing eventId/subscriptionId"
+          );
+
+          return false;
+      }
+
+      Subscription subscription =
+          retrieveSubscriptionExpanded(subscriptionId);
+
+      SubscriptionResolution resolution =
+          resolveCryptoLinkSubscription(subscription);
+
+      if (resolution == null) {
+          recordIgnoredEvent(
+              eventId,
+              "IGNORED_WRONG_PRODUCT"
+          );
+
+          return true;
+      }
+
+      OffsetDateTime now =
+          OffsetDateTime.now(ZoneOffset.UTC);
+
+      Boolean processed = transactionTemplate.execute(tx -> {
+
+          if (!reserveEvent(eventId)) {
+              return false;
+          }
+
+          int updated = fulfillRepo.updateSubscriptionState(
+              subscriptionId,
+              "canceled",
+              false,
+              false,
+              resolveCurrentPeriodEnd(subscription),
+              fromEpoch(subscription.getCancelAt()),
+              now
+          );
+
+          if (updated != 1) {
+              throw new IllegalStateException(
+                  "Subscription deletion affected "
+                      + updated
+                      + " rows for "
+                      + subscriptionId
+              );
+          }
+
+          String eventStatus = deactivateBillingCredential(
+              subscriptionId
+          );
+
+          markEventCompleted(eventId, eventStatus);
+
+          return true;
+      });
+
+      if (!Boolean.TRUE.equals(processed)) {
+          log.info(
+              "Stripe subscription deletion duplicate "
+                  + "ignored eventId={}",
+              eventId
+          );
+
+          return true;
+      }
+
+      log.info(
+          "Stripe subscription deletion processed "
+              + "eventId={} subscriptionId={}",
+          eventId,
+          subscriptionId
+      );
+
+      return true;
   }
 
     private Session retrieveSessionExpanded(
         String sessionId
-    )   throws Exception {
-    ensureStripeConfiguration();
+    ) throws Exception {
 
-    Stripe.apiKey = stripeSecretKey;
+        ensureStripeConfiguration();
 
-    Map<String, Object> params = new HashMap<>();
-    params.put(
-        "expand",
-        List.of("customer", "subscription")
-    );
+        Map<String, Object> params = new HashMap<>();
 
-    return Session.retrieve(sessionId, params, null);
+        params.put(
+            "expand",
+            List.of("customer", "subscription")
+        );
+
+        RequestOptions options =
+            RequestOptions.builder()
+                .setApiKey(stripeSecretKey)
+                .build();
+
+        Session session = Session.retrieve(
+            sessionId,
+            params,
+            options
+        );
+
+        StripeBillingPolicy.requireObjectMode(
+            stripeMode,
+            session.getLivemode()
+        );
+
+        return session;
     }
 
     private Subscription retrieveSubscriptionExpanded(
-      String subscriptionId
+        String subscriptionId
     ) throws Exception {
 
-    ensureStripeConfiguration();
-    Stripe.apiKey = stripeSecretKey;
+        ensureStripeConfiguration();
 
-    Map<String, Object> params = new HashMap<>();
-    params.put(
-      "expand",
-      List.of("items.data.price.product")
-    );
+        Map<String, Object> params = new HashMap<>();
 
-    return Subscription.retrieve(
-      subscriptionId,
-      params,
-      null
-    );
-  }
+        params.put(
+            "expand",
+            List.of("items.data.price.product")
+        );
+
+        RequestOptions options =
+            RequestOptions.builder()
+                .setApiKey(stripeSecretKey)
+                .build();
+
+        Subscription subscription = Subscription.retrieve(
+            subscriptionId,
+            params,
+            options
+        );
+
+        StripeBillingPolicy.requireObjectMode(
+            stripeMode,
+            subscription.getLivemode()
+        );
+
+        return subscription;
+    }
 
     private SubscriptionResolution resolveCryptoLinkSubscription(
       String subscriptionId
@@ -576,8 +672,8 @@ public class StripeFulfillmentService {
     Subscription subscription =
         retrieveSubscriptionExpanded(subscriptionId);
 
-    return resolveCryptoLinkSubscription(subscription);   
-    } 
+    return resolveCryptoLinkSubscription(subscription);
+    }
 
     private SubscriptionResolution resolveCryptoLinkSubscription(
     Subscription subscription
@@ -732,44 +828,68 @@ public class StripeFulfillmentService {
   }
 
   private boolean reserveEvent(String eventId) {
-    int rows = jdbc.update("""
-      insert into cryptolink_stripe_events(
-        event_id,
-        status
-      )
-      values (?, 'PROCESSING')
-      on conflict (event_id) do nothing
-      """,
-      eventId
-    );
 
-    return rows == 1;
+      int rows = jdbc.update("""
+          INSERT INTO cryptolink_stripe_events(
+              event_id,
+              status
+          )
+          VALUES (?, 'PROCESSING')
+          ON CONFLICT (event_id) DO NOTHING
+          """,
+          eventId
+      );
+
+      if (rows == 1) {
+          return true;
+      }
+
+      String existingStatus = jdbc.queryForObject("""
+          SELECT status
+          FROM cryptolink_stripe_events
+          WHERE event_id = ?
+          """,
+          String.class,
+          eventId
+      );
+
+      if (existingStatus != null && Set.of(
+          "COMPLETED",
+          "DUPLICATE_SUBSCRIPTION",
+          "IGNORED_WRONG_PRODUCT",
+          "COMPLETED_CREDENTIAL_REVIEW",
+          "IGNORED_NON_SUBSCRIPTION",
+          "COMPLETED_PAYMENT_REVIEW"
+      ).contains(existingStatus)) {
+          return false;
+      }
+
+      throw new IllegalStateException(
+          "Stripe event requires reconciliation: " + eventId
+      );
   }
 
   private void markEventCompleted(
       String eventId,
       String status
   ) {
-    jdbc.update("""
-      update cryptolink_stripe_events
-      set
-        status = ?,
-        processed_at = now()
-      where event_id = ?
-      """,
-      status,
-      eventId
-    );
-  }
+      int rows = jdbc.update("""
+          UPDATE cryptolink_stripe_events
+          SET
+              status = ?,
+              processed_at = now()
+          WHERE event_id = ?
+            AND status = 'PROCESSING'
+          """,
+          status,
+          eventId
+      );
 
-  private String genKey() {
-    byte[] bytes = new byte[24];
-    secureRandom.nextBytes(bytes);
-
-    return "cl_" +
-        Base64.getUrlEncoder()
-            .withoutPadding()
-            .encodeToString(bytes);
+      if (rows != 1) {
+          throw new IllegalStateException(
+              "Could not finalize Stripe event: " + eventId
+          );
+      }
   }
 
   private String mask(String apiKey) {
@@ -821,17 +941,47 @@ public class StripeFulfillmentService {
   }
 
   private void recordIgnoredEvent(
-    String eventId,
-    String status
+      String eventId,
+      String status
   ) {
-    if (reserveEvent(eventId)) {
-      markEventCompleted(eventId, status);
-    }
+      transactionTemplate.executeWithoutResult(tx -> {
+          if (reserveEvent(eventId)) {
+              markEventCompleted(eventId, status);
+          }
+      });
   }
-  private record PersistResult(
-    String apiKey,
-    boolean created
-  ) {}
+
+  private String deactivateBillingCredential(
+      String subscriptionId
+  ) {
+
+      int affected = apiKeys.deactivateStripeCredential(
+          subscriptionId
+      );
+
+      if (affected == 1) {
+          log.info(
+              "Stripe credential disabled subscriptionId={}",
+              subscriptionId
+          );
+
+          return "COMPLETED";
+      }
+
+      if (affected == 0) {
+          log.warn(
+              "Stripe credential unchanged; review association "
+                  + "or credential status subscriptionId={}",
+              subscriptionId
+          );
+
+          return "COMPLETED_CREDENTIAL_REVIEW";
+      }
+
+      throw new IllegalStateException(
+          "Unexpected number of affected credentials: " + affected
+      );
+  }
 
   private OffsetDateTime resolveCurrentPeriodEnd(
       Subscription subscription

@@ -5,6 +5,7 @@ import org.springframework.stereotype.Repository;
 
 import java.time.OffsetDateTime;
 import java.util.Optional;
+import java.util.UUID;
 
 @Repository
 public class FulfillmentRepository {
@@ -262,6 +263,89 @@ public class FulfillmentRepository {
         revokedAt,
         subscriptionId
     );
+  }
+
+  public boolean insertStripeFulfillment(
+      String email,
+      String plan,
+      UUID consumerId,
+      UUID credentialId,
+      String eventId,
+      String sessionId,
+      String customerId,
+      String subscriptionId,
+      String priceId,
+      String productId,
+      String subscriptionStatus
+  ) {
+
+      if (consumerId == null || credentialId == null) {
+          throw new IllegalArgumentException(
+              "Consumer and credential IDs are required"
+          );
+      }
+
+      int rows = jdbc.update("""
+          INSERT INTO cryptolink_fulfillments(
+              email,
+              plan,
+              api_key,
+              source,
+              event_id,
+              session_id,
+              customer_id,
+              subscription_id,
+              price_id,
+              product_id,
+              subscription_status,
+              email_status,
+              consumer_id,
+              updated_at
+          )
+          SELECT
+              ?,
+              c.plan,
+              k.api_key,
+              'stripe',
+              ?,
+              ?,
+              ?,
+              ?,
+              ?,
+              ?,
+              ?,
+              'PENDING',
+              c.id,
+              now()
+          FROM cryptolink_consumers c
+          JOIN cryptolink_api_keys k
+              ON k.consumer_id = c.id
+          WHERE c.id = ?
+            AND k.credential_id = ?
+            AND c.consumer_type = 'EXTERNAL'
+            AND c.status = 'ACTIVE'
+            AND c.plan = ?
+            AND c.plan IN ('BUSINESS', 'PRO')
+            AND k.plan = c.plan
+            AND k.status = 'ACTIVE'
+            AND k.revoked_at IS NULL
+            AND k.key_hash IS NOT NULL
+          ON CONFLICT DO NOTHING
+          """,
+          email,
+          eventId,
+          sessionId,
+          customerId,
+          subscriptionId,
+          priceId,
+          productId,
+          subscriptionStatus,
+          consumerId,
+          credentialId,
+          plan
+      );
+
+      return rows == 1;
   }
 
   public Optional<StripeCustomerRow> findActiveStripeCustomerByApiKey(
