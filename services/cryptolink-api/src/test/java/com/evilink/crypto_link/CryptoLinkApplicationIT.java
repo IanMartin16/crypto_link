@@ -11,21 +11,35 @@ import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 
+import com.evilink.crypto_link.security.ApiKeyFilter;
+import com.evilink.crypto_link.security.ApiKeyStore;
+import com.evilink.crypto_link.security.CredentialLifecycleService;
+
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.context.WebApplicationContext;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.util.List;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 @ActiveProfiles("integration")
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.MOCK, properties = {
 		"cryptolink.scheduling.enabled=false",
-        "cryptolink.flyway.force=false",
-        "cryptolink.stripe.mode=TEST",
-        "cryptolink.stripe.secret-key=sk_test_context_only",
-        "cryptolink.stripe.portal-url=https://example.invalid/",
-        "cryptolink.resend.api-key=re_test_context_only",
-        "cryptolink.resend.from=CryptoLink Integration <noreply@example.invalid>",
-        "spring.flyway.enabled=true",
-        "spring.flyway.clean-disabled=true",
-        "spring.flyway.validate-on-migrate=true",
-        "spring.jpa.hibernate.ddl-auto=none"
+		"cryptolink.flyway.force=false",
+		"cryptolink.stripe.mode=TEST",
+		"cryptolink.stripe.secret-key=sk_test_context_only",
+		"cryptolink.stripe.portal-url=https://example.invalid/",
+		"cryptolink.resend.api-key=re_test_context_only",
+		"cryptolink.resend.from=CryptoLink Integration <noreply@example.invalid>",
+		"spring.flyway.enabled=true",
+		"spring.flyway.clean-disabled=true",
+		"spring.flyway.validate-on-migrate=true",
+		"spring.jpa.hibernate.ddl-auto=none"
 })
 class CryptoLinkApplicationIT {
 
@@ -41,6 +55,12 @@ class CryptoLinkApplicationIT {
 
 	@Autowired
 	private Flyway flyway;
+
+	@Autowired
+	private ApiKeyFilter apiKeyFilter;
+
+	@Autowired
+	private CredentialLifecycleService lifecycle;
 
 	@DynamicPropertySource
 	static void configureDatabase(
@@ -85,5 +105,103 @@ class CryptoLinkApplicationIT {
 				"Scheduled jobs must remain disabled");
 
 		assertDoesNotThrow(flyway::validate);
+	}
+
+	@Test
+	@Transactional
+	void shouldPreserveLegacyAuthenticationDuringTransition()
+			throws Exception {
+
+		// Defensa adicional antes de modificar datos de prueba
+		assertEquals(
+				"cryptolink_test",
+				jdbc.queryForObject(
+						"SELECT current_database()",
+						String.class));
+
+		MockMvc mvc = MockMvcBuilders
+				.webAppContextSetup(
+						(WebApplicationContext) context)
+				.addFilters(apiKeyFilter)
+				.build();
+
+		record LegacyCase(
+				String consumerType,
+				ApiKeyStore.Plan plan) {
+		}
+
+		var cases = List.of(
+				new LegacyCase(
+						"INTERNAL",
+						ApiKeyStore.Plan.PRO),
+				new LegacyCase(
+						"DEVELOPMENT",
+						ApiKeyStore.Plan.PRO),
+				new LegacyCase(
+						"DEVELOPMENT",
+						ApiKeyStore.Plan.BUSINESS),
+				new LegacyCase(
+						"EXTERNAL",
+						ApiKeyStore.Plan.FREE));
+
+		for (LegacyCase item : cases) {
+
+			var issued = lifecycle.createExternal(
+					item.plan(),
+					null);
+
+			// Reproducir el estado actual de nuestros consumidores
+			int updated = jdbc.update("""
+					UPDATE cryptolink_consumers
+					SET consumer_type = ?,
+					    status = 'PENDING_REVIEW'
+					WHERE id = ?
+					""",
+					item.consumerType(),
+					issued.consumerId());
+
+			assertEquals(1, updated);
+
+			// Validar autenticación real a través del filtro
+			mvc.perform(get("/v1/me")
+					.header("x-api-key", issued.apiKey()))
+					.andExpect(status().isOk())
+					.andExpect(header().string(
+							"X-Plan",
+							item.plan().name()))
+					.andExpect(jsonPath("$.plan")
+							.value(item.plan().name()))
+					.andExpect(
+							jsonPath("$.limits.requestsPerMinute")
+									.value(item.plan().requestsPerMinute))
+					.andExpect(
+							jsonPath("$.limits.maxSymbols")
+									.value(item.plan().maxSymbols))
+					.andExpect(
+							jsonPath("$.limits.sseConnections")
+									.value(item.plan().sseConnections));
+
+			// Confirmar que la revocación del nuevo modelo
+			// también bloquea la autenticación legacy.
+			if ("EXTERNAL".equals(item.consumerType())) {
+
+				assertTrue(lifecycle.revoke(
+						issued.consumerId(),
+						issued.credentialId()));
+
+				mvc.perform(get("/v1/me")
+						.header("x-api-key", issued.apiKey()))
+						.andExpect(status().isUnauthorized());
+			}
+		}
+
+		// Credencial inexistente
+		mvc.perform(get("/v1/me")
+				.header("x-api-key", "cl_invalid_test_key"))
+				.andExpect(status().isUnauthorized());
+
+		// Sin credencial
+		mvc.perform(get("/v1/me"))
+				.andExpect(status().isUnauthorized());
 	}
 }

@@ -27,9 +27,9 @@ public class ApiKeyFilter extends OncePerRequestFilter {
   private static final Logger log = LoggerFactory.getLogger(ApiKeyFilter.class);
 
   public ApiKeyFilter(ApiKeyStore store,
-                      RateLimiter limiter,
-                      SseTokenService sseTokenService,
-                      ApiMetrics metrics) {
+      RateLimiter limiter,
+      SseTokenService sseTokenService,
+      ApiMetrics metrics) {
     this.store = store;
     this.limiter = limiter;
     this.sseTokenService = sseTokenService;
@@ -47,31 +47,31 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     }
 
     return p.startsWith("/actuator")
-      || p.equals("/error")
-      || p.startsWith("/admin")
-      || p.equals("/v1/ping")
-      || p.equals("/v1/symbols")
-      || p.equals("/v1/fiats")
-      || p.equals("/v1/meta")
-      || p.equals("/docs")
-      || p.startsWith("/swagger-ui")
-      || p.equals("/api-docs")
-      || p.startsWith("/api-docs/")
-      || p.startsWith("/v3/api-docs")
-      || p.startsWith("/v1/billing")
-      || p.startsWith("/v1/billing/checkout")
-      || p.startsWith("/v1/snapshot")
-      || p.startsWith("/api/health")
-      || p.startsWith("/api/health/live")
-      || p.startsWith("/api/health/ready")
-      || p.startsWith("/stripe")
-      || p.startsWith("/stripe/webhook");
+        || p.equals("/error")
+        || p.startsWith("/admin")
+        || p.equals("/v1/ping")
+        || p.equals("/v1/symbols")
+        || p.equals("/v1/fiats")
+        || p.equals("/v1/meta")
+        || p.equals("/docs")
+        || p.startsWith("/swagger-ui")
+        || p.equals("/api-docs")
+        || p.startsWith("/api-docs/")
+        || p.startsWith("/v3/api-docs")
+        || p.startsWith("/v1/billing")
+        || p.startsWith("/v1/billing/checkout")
+        || p.startsWith("/v1/snapshot")
+        || p.startsWith("/api/health")
+        || p.startsWith("/api/health/live")
+        || p.startsWith("/api/health/ready")
+        || p.startsWith("/stripe")
+        || p.startsWith("/stripe/webhook");
   }
 
   @Override
   protected void doFilterInternal(HttpServletRequest request,
-                                  HttpServletResponse response,
-                                  FilterChain filterChain) throws ServletException, IOException {
+      HttpServletResponse response,
+      FilterChain filterChain) throws ServletException, IOException {
 
     String path = request.getRequestURI();
 
@@ -86,15 +86,15 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     // 1. Resolve credential from SSE token
 
     if ((apiKey == null || apiKey.isBlank())
-            && path.startsWith("/v1/stream/")) {
+        && path.startsWith("/v1/stream/")) {
 
-        String token = request.getParameter("token");
+      String token = request.getParameter("token");
 
-        var ctx = sseTokenService.resolve(token);
+      var ctx = sseTokenService.resolve(token);
 
-        if (ctx != null) {
-            apiKey = ctx.apiKey;
-        }
+      if (ctx != null) {
+        apiKey = ctx.apiKey;
+      }
     }
 
     // 2. Always validate current credential state
@@ -103,21 +103,19 @@ public class ApiKeyFilter extends OncePerRequestFilter {
 
     if (planOpt.isEmpty()) {
 
-        metrics.incDenied("invalid_or_missing_key");
+      metrics.incDenied("invalid_or_missing_key");
 
-        writeJson(
-                request,
-                response,
-                401,
-                "Invalid or missing x-api-key"
-        );
+      writeJson(
+          request,
+          response,
+          401,
+          "Invalid or missing x-api-key");
 
-        log.warn(
-                "Denied request: missing/invalid credentials path={}",
-                request.getRequestURI()
-        );
+      log.warn(
+          "Denied request: missing/invalid credentials path={}",
+          request.getRequestURI());
 
-        return;
+      return;
     }
 
     ApiKeyStore.Plan plan = planOpt.get();
@@ -125,7 +123,8 @@ public class ApiKeyFilter extends OncePerRequestFilter {
     apiKey = apiKey.trim();
 
     // 3) Rate limit + headers "pro"
-    //    (asume que RateLimiter.check regresa un objeto con allowed/limit/remaining/resetEpochSec/used)
+    // (asume que RateLimiter.check regresa un objeto con
+    // allowed/limit/remaining/resetEpochSec/used)
     var d = limiter.check(apiKey, plan.requestsPerMinute);
 
     response.setHeader("X-Plan", plan.name());
@@ -154,32 +153,34 @@ public class ApiKeyFilter extends OncePerRequestFilter {
   }
 
   private void writeJson(HttpServletRequest req, HttpServletResponse res, int status, String error) throws IOException {
-  String rid = (String) req.getAttribute("requestId"); // lo setea RequestIdFilter
+    String rid = (String) req.getAttribute("requestId"); // lo setea RequestIdFilter
 
-  // ultra defensivo
-  if (rid == null || rid.isBlank()) {
-    rid = java.util.UUID.randomUUID().toString();
-    req.setAttribute("requestId", rid);
+    // ultra defensivo
+    if (rid == null || rid.isBlank()) {
+      rid = java.util.UUID.randomUUID().toString();
+      req.setAttribute("requestId", rid);
+    }
+
+    // siempre reflejarlo en response
+    if (res.getHeader("X-Request-Id") == null) {
+      res.setHeader("X-Request-Id", rid);
+    }
+
+    res.setStatus(status);
+    res.setContentType(MediaType.APPLICATION_JSON_VALUE);
+
+    String safeMsg = (error == null) ? "Error" : error.replace("\"", "\\\"");
+    res.getWriter().write(("""
+         {"ok":false,"error":"%s","requestId":"%s"}
+        """).formatted(safeMsg, rid));
   }
-
-  // siempre reflejarlo en response
-   if (res.getHeader("X-Request-Id") == null) {
-    res.setHeader("X-Request-Id", rid);
-   }
-
-   res.setStatus(status);
-   res.setContentType(MediaType.APPLICATION_JSON_VALUE);
-
-   String safeMsg = (error == null) ? "Error" : error.replace("\"", "\\\"");
-   res.getWriter().write(("""
-     {"ok":false,"error":"%s","requestId":"%s"}
-    """).formatted(safeMsg, rid));
-}
 
   // Para no loggear completa la apiKey
   private String safeKey(String apiKey) {
-    if (apiKey == null) return "";
-    if (apiKey.length() <= 6) return "***";
+    if (apiKey == null)
+      return "";
+    if (apiKey.length() <= 6)
+      return "***";
     return apiKey.substring(0, 3) + "***" + apiKey.substring(apiKey.length() - 3);
   }
 }
