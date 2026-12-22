@@ -12,7 +12,6 @@ import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.util.UriComponentsBuilder;
 import io.swagger.v3.oas.annotations.Hidden;
 
-
 import java.util.Map;
 import java.util.UUID;
 
@@ -24,8 +23,7 @@ public class BillingController {
   private final FulfillmentRepository fulfillments;
 
   public BillingController(
-    FulfillmentRepository fulfillments
-  ) {
+      FulfillmentRepository fulfillments) {
     this.fulfillments = fulfillments;
   }
 
@@ -47,17 +45,17 @@ public class BillingController {
   @Value("${cryptolink.stripe.mode:}")
   private String stripeMode;
 
-  public record CheckoutReq(String email) {}
+  public record CheckoutReq(String email) {
+  }
 
   @PostMapping("/checkout")
   public Map<String, Object> checkout(
       @RequestParam String plan,
       @RequestBody CheckoutReq body,
-      @RequestHeader(name = "Idempotency-Key", required = false) String idemKey
-  ) throws Exception {
+      @RequestHeader(name = "Idempotency-Key", required = false) String idemKey) throws Exception {
 
     // ---- Validaciones base
-    
+
     ensureStripeConfigured();
 
     if (landingUrl == null || landingUrl.isBlank()) {
@@ -93,7 +91,7 @@ public class BillingController {
 
     // ---- URLs (blindadas, sin concatenación manual)
     String successUrl = buildLandingUrl("success", p);
-    String cancelUrl  = buildLandingUrl("cancel",  p);
+    String cancelUrl = buildLandingUrl("cancel", p);
 
     // ---- Crea sesión de Checkout
     SessionCreateParams params = SessionCreateParams.builder()
@@ -114,8 +112,7 @@ public class BillingController {
             SessionCreateParams.LineItem.builder()
                 .setPrice(priceId)
                 .setQuantity(1L)
-                .build()
-        )
+                .build())
 
         // ✅ metadata también en la suscripción (fallback)
         .setSubscriptionData(
@@ -123,8 +120,7 @@ public class BillingController {
                 .putMetadata("app", "cryptolink")
                 .putMetadata("plan", p)
                 .putMetadata("email", email)
-                .build()
-        )
+                .build())
         .build();
 
     com.stripe.net.RequestOptions opts = com.stripe.net.RequestOptions.builder()
@@ -138,8 +134,7 @@ public class BillingController {
         "plan", p,
         "email", email,
         "url", session.getUrl(),
-        "sessionId", session.getId()
-    );
+        "sessionId", session.getId());
   }
 
   private String buildLandingUrl(String status, String plan) {
@@ -152,112 +147,99 @@ public class BillingController {
         .fromUriString(landingUrl.trim())
         .queryParam("status", status)
         .queryParam("plan", plan)
-        .fragment("purchase") //  regresa directo al widget
+        .fragment("purchase") // regresa directo al widget
         .build(true)
         .toUriString();
   }
 
   private void ensureStripeConfigured() {
 
-      try {
+    try {
 
-          StripeBillingPolicy.requireApiKeyMode(
-              stripeMode,
-              stripeSecret
-          );
+      StripeBillingPolicy.requireApiKeyMode(
+          stripeMode,
+          stripeSecret);
 
-      } catch (IllegalStateException ex) {
+    } catch (IllegalStateException ex) {
 
-          throw new ResponseStatusException(
-              HttpStatus.INTERNAL_SERVER_ERROR,
-              "Stripe environment configuration error"
-          );
-      }
+      throw new ResponseStatusException(
+          HttpStatus.INTERNAL_SERVER_ERROR,
+          "Stripe environment configuration error");
+    }
   }
 
-  public record PortalReq(String apiKey) {}
+  public record PortalReq(String apiKey) {
+  }
 
   @PostMapping("/portal")
-    public Map<String, Object> portal(
-        @RequestBody PortalReq body
-    ) throws Exception {
+  public Map<String, Object> portal(
+      @RequestBody PortalReq body) throws Exception {
 
-  ensureStripeConfigured();
+    ensureStripeConfigured();
 
     if (body == null
-      || body.apiKey() == null
-      || body.apiKey().isBlank()) {
+        || body.apiKey() == null
+        || body.apiKey().isBlank()) {
       throw new ResponseStatusException(
-        HttpStatus.BAD_REQUEST,
-        "Missing apiKey"
-      );
+          HttpStatus.BAD_REQUEST,
+          "Missing apiKey");
     }
 
     if (portalReturnUrl == null
-      || portalReturnUrl.isBlank()) {
+        || portalReturnUrl.isBlank()) {
       throw new ResponseStatusException(
-        HttpStatus.INTERNAL_SERVER_ERROR,
-        "Missing cryptolink.stripe.portal-return-url"
-      );
+          HttpStatus.INTERNAL_SERVER_ERROR,
+          "Missing cryptolink.stripe.portal-return-url");
     }
 
-  String apiKey = body.apiKey().trim();
+    String apiKey = body.apiKey().trim();
 
-  var customer =
-      fulfillments.findActiveStripeCustomerByApiKey(
-          apiKey
-      );
+    var customer = fulfillments.findActiveStripeCustomerByApiKey(
+        apiKey);
 
-  if (customer.isEmpty()) {
-    throw new ResponseStatusException(
-        HttpStatus.NOT_FOUND,
-        "No active Stripe subscription for API key"
-    );
-  }
+    if (customer.isEmpty()) {
+      throw new ResponseStatusException(
+          HttpStatus.NOT_FOUND,
+          "No active Stripe subscription for API key");
+    }
 
-  var row = customer.get();
+    var row = customer.get();
 
-  if (row.customerId() == null
-      || row.customerId().isBlank()) {
-    throw new ResponseStatusException(
-        HttpStatus.NOT_FOUND,
-        "Stripe customer not found"
-    );
-  }
+    if (row.customerId() == null
+        || row.customerId().isBlank()) {
+      throw new ResponseStatusException(
+          HttpStatus.NOT_FOUND,
+          "Stripe customer not found");
+    }
 
-  Stripe.apiKey = stripeSecret;
+    Stripe.apiKey = stripeSecret;
 
-  /*
-   * Usamos nombres completos porque ya existen imports llamados
-   * Session y SessionCreateParams para Checkout.
-   */
-  com.stripe.param.billingportal.SessionCreateParams params =
-      com.stripe.param.billingportal.SessionCreateParams
-          .builder()
-          .setCustomer(row.customerId())
-          .setReturnUrl(portalReturnUrl.trim())
-          .build();
+    /*
+     * Usamos nombres completos porque ya existen imports llamados
+     * Session y SessionCreateParams para Checkout.
+     */
+    com.stripe.param.billingportal.SessionCreateParams params = com.stripe.param.billingportal.SessionCreateParams
+        .builder()
+        .setCustomer(row.customerId())
+        .setReturnUrl(portalReturnUrl.trim())
+        .build();
 
-  com.stripe.model.billingportal.Session portalSession =
-      com.stripe.model.billingportal.Session.create(
-          params
-      );
+    com.stripe.model.billingportal.Session portalSession = com.stripe.model.billingportal.Session.create(
+        params);
 
-  if (portalSession.getUrl() == null
-      || portalSession.getUrl().isBlank()) {
-    throw new ResponseStatusException(
-        HttpStatus.BAD_GATEWAY,
-        "Stripe did not return a portal URL"
-    );
-  }
+    if (portalSession.getUrl() == null
+        || portalSession.getUrl().isBlank()) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_GATEWAY,
+          "Stripe did not return a portal URL");
+    }
 
-  return Map.of(
-      "ok", true,
-      "url", portalSession.getUrl(),
-      "plan", row.plan(),
-      "subscriptionStatus", row.subscriptionStatus(),
-      "cancellationScheduled",
-      row.cancellationScheduled()
-    );
+    return Map.of(
+        "ok", true,
+        "url", portalSession.getUrl(),
+        "plan", row.plan(),
+        "subscriptionStatus", row.subscriptionStatus(),
+        "cancellationScheduled",
+        row.cancellationScheduled());
   }
 }

@@ -10,16 +10,15 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 public class FlywayForceRunner {
 
-    @Bean
-      ApplicationRunner flywayForce(
-        ObjectProvider<Flyway> flywayProvider,
-        @Value("${cryptolink.flyway.force:false}") boolean force
-    ) {
-      return args -> {
-        Flyway flyway = flywayProvider.getIfAvailable();
-        if (force && flyway != null) {
-           flyway.migrate();
-        }
-      };
-    }
+  @Bean
+  ApplicationRunner flywayForce(
+      ObjectProvider<Flyway> flywayProvider,
+      @Value("${cryptolink.flyway.force:false}") boolean force) {
+    return args -> {
+      Flyway flyway = flywayProvider.getIfAvailable();
+      if (force && flyway != null) {
+        flyway.migrate();
+      }
+    };
+  }
 }

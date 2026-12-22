@@ -21,8 +21,7 @@ public class SmtpEmailService {
   public SmtpEmailService(
       @Value("${cryptolink.resend.api-key:}") String apiKey,
       @Value("${cryptolink.resend.from:}") String from,
-      @Value("${cryptolink.stripe.portal-url:}") String portalUrl
-  ) {
+      @Value("${cryptolink.stripe.portal-url:}") String portalUrl) {
     if (apiKey == null || apiKey.isBlank()) {
       throw new IllegalStateException("Missing cryptolink.resend.api-key (expected re_...)");
     }
@@ -38,9 +37,12 @@ public class SmtpEmailService {
   }
 
   public void sendApiKey(String to, String plan, String apiKey) throws ResendException {
-    if (to == null || to.isBlank()) throw new IllegalArgumentException("Missing 'to' email");
-    if (plan == null || plan.isBlank()) throw new IllegalArgumentException("Missing plan");
-    if (apiKey == null || apiKey.isBlank()) throw new IllegalArgumentException("Missing apiKey");
+    if (to == null || to.isBlank())
+      throw new IllegalArgumentException("Missing 'to' email");
+    if (plan == null || plan.isBlank())
+      throw new IllegalArgumentException("Missing plan");
+    if (apiKey == null || apiKey.isBlank())
+      throw new IllegalArgumentException("Missing apiKey");
 
     String email = to.trim().toLowerCase();
     String p = plan.trim().toUpperCase();
@@ -53,10 +55,10 @@ public class SmtpEmailService {
     }
     String text = """
         ¡Listo!
-        
+
         Tu plan: %s
         Tu API Key: %s
-        
+
         Guárdala en un lugar seguro. Si crees que se filtró, genera otra.
         """.formatted(p, apiKey);
 
@@ -75,8 +77,9 @@ public class SmtpEmailService {
           <p style="font-size:12px;color:#666">
             Si cancelas, normalmente el acceso se mantiene hasta el final del periodo ya pagado.
           </p>
-          """.formatted(safeUrl);
-    }    
+          """
+          .formatted(safeUrl);
+    }
 
     String html = """
         <div style="font-family:Arial,sans-serif;line-height:1.5">
@@ -113,9 +116,13 @@ public class SmtpEmailService {
             attempt, sc, e.getErrorName(), e.getMessage());
 
         boolean retryable = (sc == 429) || (sc >= 500 && sc <= 599);
-        if (!retryable || attempt == 2) throw e;
+        if (!retryable || attempt == 2)
+          throw e;
 
-        try { Thread.sleep(600L * attempt); } catch (InterruptedException ignored) {}
+        try {
+          Thread.sleep(600L * attempt);
+        } catch (InterruptedException ignored) {
+        }
       }
     }
 
@@ -123,11 +130,12 @@ public class SmtpEmailService {
   }
 
   private static String escapeHtml(String s) {
-    if (s == null) return "";
+    if (s == null)
+      return "";
     return s.replace("&", "&amp;")
-            .replace("<", "&lt;")
-            .replace(">", "&gt;")
-            .replace("\"", "&quot;")
-            .replace("'", "&#39;");
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;");
   }
 }
