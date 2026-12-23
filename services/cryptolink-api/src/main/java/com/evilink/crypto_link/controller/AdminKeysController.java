@@ -51,8 +51,7 @@ public class AdminKeysController {
 
         return MessageDigest.isEqual(
                 expected.getBytes(StandardCharsets.UTF_8),
-                provided.getBytes(StandardCharsets.UTF_8)
-        );
+                provided.getBytes(StandardCharsets.UTF_8));
     }
 
     private void requireAdmin(
@@ -65,8 +64,7 @@ public class AdminKeysController {
         if (!validSecret || !validMaster) {
             throw new ResponseStatusException(
                     HttpStatus.UNAUTHORIZED,
-                    "Unauthorized"
-            );
+                    "Unauthorized");
         }
     }
 
@@ -75,23 +73,13 @@ public class AdminKeysController {
     @PostMapping("/credentials")
     public ResponseEntity<Map<String, Object>> create(
 
-            @RequestHeader(
-                    value = "x-admin-secret",
-                    required = false
-            ) String secret,
+            @RequestHeader(value = "x-admin-secret", required = false) String secret,
 
-            @RequestHeader(
-                    value = "x-master-admin",
-                    required = false
-            ) String master,
+            @RequestHeader(value = "x-master-admin", required = false) String master,
 
-            @RequestParam(
-                    defaultValue = "FREE"
-            ) String plan,
+            @RequestParam(defaultValue = "FREE") String plan,
 
-            @RequestParam(
-                    required = false
-            ) String expiresAtIso
+            @RequestParam(required = false) String expiresAtIso
 
     ) {
 
@@ -101,13 +89,11 @@ public class AdminKeysController {
 
         try {
             selectedPlan = ApiKeyStore.Plan.valueOf(
-                    plan.trim().toUpperCase(Locale.ROOT)
-            );
+                    plan.trim().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
-                    "Unsupported CryptoLink plan"
-            );
+                    "Unsupported CryptoLink plan");
         }
 
         OffsetDateTime expiresAt = null;
@@ -117,20 +103,17 @@ public class AdminKeysController {
 
             try {
                 expiresAt = OffsetDateTime.parse(
-                        expiresAtIso.trim()
-                );
+                        expiresAtIso.trim());
             } catch (DateTimeParseException e) {
                 throw new ResponseStatusException(
                         HttpStatus.BAD_REQUEST,
-                        "Invalid expiration date"
-                );
+                        "Invalid expiration date");
             }
 
             if (!expiresAt.isAfter(OffsetDateTime.now())) {
                 throw new ResponseStatusException(
                         HttpStatus.BAD_REQUEST,
-                        "Expiration must be in the future"
-                );
+                        "Expiration must be in the future");
             }
         }
 
@@ -139,13 +122,11 @@ public class AdminKeysController {
         try {
             issued = lifecycle.createExternal(
                     selectedPlan,
-                    expiresAt
-            );
+                    expiresAt);
         } catch (IllegalArgumentException e) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_REQUEST,
-                    "Invalid credential configuration"
-            );
+                    "Invalid credential configuration");
         }
 
         Map<String, Object> response = new LinkedHashMap<>();
@@ -162,8 +143,7 @@ public class AdminKeysController {
                 "expiresAt",
                 issued.expiresAt() == null
                         ? null
-                        : issued.expiresAt().toString()
-        );
+                        : issued.expiresAt().toString());
 
         return ResponseEntity
                 .status(HttpStatus.CREATED)
@@ -173,20 +153,12 @@ public class AdminKeysController {
 
     // REVOKE CREDENTIAL BY ID
 
-    @PostMapping(
-        "/consumers/{consumerId}/credentials/{credentialId}/revoke"
-    )
+    @PostMapping("/consumers/{consumerId}/credentials/{credentialId}/revoke")
     public ResponseEntity<Map<String, Object>> revoke(
 
-            @RequestHeader(
-                    value = "x-admin-secret",
-                    required = false
-            ) String secret,
+            @RequestHeader(value = "x-admin-secret", required = false) String secret,
 
-            @RequestHeader(
-                    value = "x-master-admin",
-                    required = false
-            ) String master,
+            @RequestHeader(value = "x-master-admin", required = false) String master,
 
             @PathVariable("consumerId") UUID consumerId,
 
@@ -198,8 +170,7 @@ public class AdminKeysController {
 
         boolean revoked = lifecycle.revoke(
                 consumerId,
-                credentialId
-        );
+                credentialId);
 
         if (!revoked) {
             return ResponseEntity
@@ -208,8 +179,7 @@ public class AdminKeysController {
                     .body(Map.of(
                             "ok", false,
                             "error",
-                            "Credential not found or already revoked"
-                    ));
+                            "Credential not found or already revoked"));
         }
 
         return ResponseEntity.ok()
@@ -218,7 +188,6 @@ public class AdminKeysController {
                         "ok", true,
                         "consumerId", consumerId,
                         "credentialId", credentialId,
-                        "revoked", true
-                ));
+                        "revoked", true));
     }
 }

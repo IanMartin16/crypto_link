@@ -31,16 +31,13 @@ class AdminKeysControllerTest {
 
         lifecycle = mock(CredentialLifecycleService.class);
 
-        AdminKeysController controller =
-                new AdminKeysController(lifecycle);
+        AdminKeysController controller = new AdminKeysController(lifecycle);
 
         ReflectionTestUtils.setField(
-                controller, "adminSecret", ADMIN
-        );
+                controller, "adminSecret", ADMIN);
 
         ReflectionTestUtils.setField(
-                controller, "masterAdminKey", MASTER
-        );
+                controller, "masterAdminKey", MASTER);
 
         mvc = MockMvcBuilders
                 .standaloneSetup(controller)
@@ -50,17 +47,14 @@ class AdminKeysControllerTest {
     @Test
     void shouldCreateExternalCredential() throws Exception {
 
-        var issued =
-                new CredentialLifecycleService.IssuedCredential(
-                        consumerId,
-                        credentialId,
-                        "cl_example_test_only",
-                        null
-                );
+        var issued = new CredentialLifecycleService.IssuedCredential(
+                consumerId,
+                credentialId,
+                "cl_example_test_only",
+                null);
 
         when(lifecycle.createExternal(
-                ApiKeyStore.Plan.FREE, null
-        )).thenReturn(issued);
+                ApiKeyStore.Plan.FREE, null)).thenReturn(issued);
 
         mvc.perform(post("/admin/v1/credentials")
                 .header("x-admin-secret", ADMIN)
@@ -80,8 +74,7 @@ class AdminKeysControllerTest {
                         .value("cl_example_test_only"));
 
         verify(lifecycle).createExternal(
-                ApiKeyStore.Plan.FREE, null
-        );
+                ApiKeyStore.Plan.FREE, null);
     }
 
     @Test
