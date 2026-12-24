@@ -127,22 +127,31 @@ class CryptoLinkApplicationIT {
 
 		record LegacyCase(
 				String consumerType,
+				String consumerStatus,
 				ApiKeyStore.Plan plan) {
 		}
 
 		var cases = List.of(
 				new LegacyCase(
 						"INTERNAL",
+						"ACTIVE",
 						ApiKeyStore.Plan.PRO),
 				new LegacyCase(
 						"DEVELOPMENT",
+						"ACTIVE",
 						ApiKeyStore.Plan.PRO),
 				new LegacyCase(
 						"DEVELOPMENT",
+						"ACTIVE",
 						ApiKeyStore.Plan.BUSINESS),
 				new LegacyCase(
 						"EXTERNAL",
-						ApiKeyStore.Plan.FREE));
+						"ACTIVE",
+						ApiKeyStore.Plan.FREE),
+				new LegacyCase(
+						"UNCLASSIFIED",
+						"PENDING_REVIEW",
+						ApiKeyStore.Plan.BUSINESS));
 
 		for (LegacyCase item : cases) {
 
@@ -154,10 +163,11 @@ class CryptoLinkApplicationIT {
 			int updated = jdbc.update("""
 					UPDATE cryptolink_consumers
 					SET consumer_type = ?,
-					    status = 'PENDING_REVIEW'
+					    status = ?
 					WHERE id = ?
 					""",
 					item.consumerType(),
+					item.consumerStatus(),
 					issued.consumerId());
 
 			assertEquals(1, updated);
@@ -188,6 +198,38 @@ class CryptoLinkApplicationIT {
 				assertTrue(lifecycle.revoke(
 						issued.consumerId(),
 						issued.credentialId()));
+
+				mvc.perform(get("/v1/me")
+						.header("x-api-key", issued.apiKey()))
+						.andExpect(status().isUnauthorized());
+			}
+
+			if ("INTERNAL".equals(item.consumerType())) {
+
+				assertEquals(
+						1,
+						jdbc.update("""
+								UPDATE cryptolink_consumers
+								SET status = 'SUSPENDED'
+								WHERE id = ?
+								""",
+								issued.consumerId()));
+
+				mvc.perform(get("/v1/me")
+						.header("x-api-key", issued.apiKey()))
+						.andExpect(status().isUnauthorized());
+			}
+
+			if ("UNCLASSIFIED".equals(item.consumerType())) {
+
+				assertEquals(
+						1,
+						jdbc.update("""
+								UPDATE cryptolink_consumers
+								SET status = 'DISABLED'
+								WHERE id = ?
+								""",
+								issued.consumerId()));
 
 				mvc.perform(get("/v1/me")
 						.header("x-api-key", issued.apiKey()))

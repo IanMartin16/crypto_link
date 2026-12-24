@@ -5,6 +5,13 @@ import com.evilink.crypto_link.security.ApiKeyStore;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.web.server.ResponseStatusException;
+import com.evilink.crypto_link.security.ConsumerContext;
+import com.evilink.crypto_link.security.ConsumerContextService;
+import com.evilink.crypto_link.security.ConsumerType;
+import com.evilink.crypto_link.security.EntitlementService;
+import com.evilink.crypto_link.security.LegacyAuthenticationService;
+
+import java.util.UUID;
 
 import java.util.List;
 import java.util.Optional;
@@ -17,29 +24,51 @@ class PriceBroadcasterTest {
 
     private static final String KEY = "cl_test";
 
-    private final ApiKeyStore store =
-            mock(ApiKeyStore.class);
+    private final LegacyAuthenticationService authentication = mock(LegacyAuthenticationService.class);
 
-    private final PriceBroadcaster broadcaster =
-            new PriceBroadcaster(store);
+    private final PriceBroadcaster broadcaster = new PriceBroadcaster(authentication);
+
+    private final UUID consumerId = UUID.randomUUID();
+
+    private final UUID credentialId = UUID.randomUUID();
+
+    private Optional<LegacyAuthenticationService.Access> access(
+            ApiKeyStore.Plan plan) {
+
+        var context = Optional.of(
+                new ConsumerContext(
+                        consumerId,
+                        credentialId,
+                        ConsumerType.EXTERNAL,
+                        plan,
+                        null));
+
+        var legacyAccess = new ConsumerContextService.LegacyAccess(
+                plan,
+                context);
+
+        return new EntitlementService()
+                .resolveLegacy(legacyAccess)
+                .map(limits -> new LegacyAuthenticationService.Access(
+                        plan,
+                        limits,
+                        context));
+    }
 
     @Test
     void shouldRejectInvalidCredential() {
 
-        when(store.resolvePlan(KEY))
+        when(authentication.resolve(KEY))
                 .thenReturn(Optional.empty());
 
         var exception = assertThrows(
                 ResponseStatusException.class,
                 () -> broadcaster.subscribe(
-                        KEY, List.of("BTC"), "USD"
-                )
-        );
+                        KEY, List.of("BTC"), "USD"));
 
         assertEquals(
                 401,
-                exception.getStatusCode().value()
-        );
+                exception.getStatusCode().value());
 
         assertEquals(0, broadcaster.activeConnections());
     }
@@ -48,18 +77,14 @@ class PriceBroadcasterTest {
     void shouldRejectFreePlan()
             throws Exception {
 
-        when(store.resolvePlan(KEY))
+        when(authentication.resolve(KEY))
                 .thenReturn(
-                        Optional.of(ApiKeyStore.Plan.FREE)
-                );
+                        access(ApiKeyStore.Plan.FREE));
 
         var exception = assertThrows(
-                PriceBroadcaster
-                        .TooManyConnectionsException.class,
+                PriceBroadcaster.TooManyConnectionsException.class,
                 () -> broadcaster.subscribe(
-                        KEY, List.of("BTC"), "USD"
-                )
-        );
+                        KEY, List.of("BTC"), "USD"));
 
         assertEquals(0, exception.max);
 
@@ -70,27 +95,22 @@ class PriceBroadcasterTest {
     void shouldEnforceConnectionLimit()
             throws Exception {
 
-        when(store.resolvePlan(KEY))
+        when(authentication.resolve(KEY))
                 .thenReturn(
-                        Optional.of(ApiKeyStore.Plan.BUSINESS)
-                );
+                        access(ApiKeyStore.Plan.BUSINESS));
 
         for (int i = 0; i < 5; i++) {
 
             broadcaster.subscribe(
-                    KEY, List.of("BTC"), "USD"
-            );
+                    KEY, List.of("BTC"), "USD");
         }
 
         assertEquals(5, broadcaster.activeConnections());
 
         assertThrows(
-                PriceBroadcaster
-                        .TooManyConnectionsException.class,
+                PriceBroadcaster.TooManyConnectionsException.class,
                 () -> broadcaster.subscribe(
-                        KEY, List.of("ETH"), "USD"
-                )
-        );
+                        KEY, List.of("ETH"), "USD"));
 
         assertEquals(5, broadcaster.activeConnections());
     }
@@ -99,15 +119,13 @@ class PriceBroadcasterTest {
     void shouldCloseRevokedCredentialConnections()
             throws Exception {
 
-        when(store.resolvePlan(KEY))
+        when(authentication.resolve(KEY))
                 .thenReturn(
-                        Optional.of(ApiKeyStore.Plan.PRO),
-                        Optional.empty()
-                );
+                        access(ApiKeyStore.Plan.PRO),
+                        Optional.empty());
 
         broadcaster.subscribe(
-                KEY, List.of("BTC"), "USD"
-        );
+                KEY, List.of("BTC"), "USD");
 
         assertEquals(1, broadcaster.activeConnections());
 
@@ -116,19 +134,17 @@ class PriceBroadcasterTest {
         assertEquals(0, broadcaster.activeConnections());
 
         assertTrue(
-                broadcaster.snapshotRequested().isEmpty()
-        );
+                broadcaster.snapshotRequested().isEmpty());
     }
 
     @Test
     void shouldCloseConnectionAfterSymbolLimitDowngrade()
             throws Exception {
 
-        when(store.resolvePlan(KEY))
+        when(authentication.resolve(KEY))
                 .thenReturn(
-                        Optional.of(ApiKeyStore.Plan.PRO),
-                        Optional.of(ApiKeyStore.Plan.BUSINESS)
-                );
+                        access(ApiKeyStore.Plan.PRO),
+                        access(ApiKeyStore.Plan.BUSINESS));
 
         List<String> symbols = IntStream.range(0, 16)
                 .mapToObj(i -> "TEST" + i)
@@ -147,19 +163,15 @@ class PriceBroadcasterTest {
     void shouldFailClosedWhenDatabaseIsUnavailable()
             throws Exception {
 
-        when(store.resolvePlan(KEY))
+        when(authentication.resolve(KEY))
                 .thenReturn(
-                        Optional.of(ApiKeyStore.Plan.PRO)
-                )
+                        access(ApiKeyStore.Plan.PRO))
                 .thenThrow(
                         new DataAccessResourceFailureException(
-                                "Database unavailable"
-                        )
-                );
+                                "Database unavailable"));
 
         broadcaster.subscribe(
-                KEY, List.of("BTC"), "USD"
-        );
+                KEY, List.of("BTC"), "USD");
 
         assertEquals(1, broadcaster.activeConnections());
 

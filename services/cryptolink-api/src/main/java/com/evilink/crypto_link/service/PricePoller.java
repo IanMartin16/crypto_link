@@ -30,15 +30,18 @@ public class PricePoller {
   public void tick() {
 
     // opcional: si no hay nadie conectado, ni te muevas
-    if (broadcaster.activeConnections() == 0) return;
+    if (broadcaster.activeConnections() == 0)
+      return;
 
     Map<String, Set<String>> req = broadcaster.snapshotRequested();
-    if (req.isEmpty()) return;
+    if (req.isEmpty())
+      return;
 
     for (var e : req.entrySet()) {
       String fiat = e.getKey();
       List<String> symbols = new ArrayList<>(e.getValue());
-      if (symbols.isEmpty()) continue;
+      if (symbols.isEmpty())
+        continue;
 
       // Acumula precios de todos los batches
       Map<String, Object> allPrices = new LinkedHashMap<>();
@@ -61,10 +64,9 @@ public class PricePoller {
 
         // payload único por fiat
         Map<String, Object> payload = Map.of(
-          "ts", OffsetDateTime.now().toString(),
-          "fiat", fiat.toUpperCase(),
-          "source", source
-        );
+            "ts", OffsetDateTime.now().toString(),
+            "fiat", fiat.toUpperCase(),
+            "source", source);
 
         broadcaster.broadcastPrices(fiat, payload, allPrices);
 

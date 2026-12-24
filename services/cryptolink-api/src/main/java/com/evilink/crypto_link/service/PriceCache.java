@@ -9,14 +9,15 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * CAMBIO: el caché ahora guarda PricePoint (precio + 24h + marketCap) en vez de
- * solo BigDecimal (precio). Así una sola llamada rica cada TTL trae y cachea todo.
+ * solo BigDecimal (precio). Así una sola llamada rica cada TTL trae y cachea
+ * todo.
  * Los consumidores de solo-precio extraen .price; las cards leen 24h/marketCap.
  */
 @Component
 public class PriceCache {
 
     public static class Entry {
-        public final Map<String, PricePoint> points;   // antes: Map<String,BigDecimal> prices
+        public final Map<String, PricePoint> points; // antes: Map<String,BigDecimal> prices
         public final long fetchedAtEpochMs;
         public final long expiresAtEpochMs;
 

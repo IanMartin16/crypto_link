@@ -41,10 +41,12 @@ public class SseTokenService {
 
     /** Solo para SSE: valida token y regresa contexto si sigue vivo */
     public Ctx resolve(String token) {
-        if (token == null || token.isBlank()) return null;
+        if (token == null || token.isBlank())
+            return null;
 
         Ctx ctx = tokens.get(token);
-        if (ctx == null) return null;
+        if (ctx == null)
+            return null;
 
         long now = Instant.now().getEpochSecond();
         if (ctx.expiresAtEpochSec < now) {

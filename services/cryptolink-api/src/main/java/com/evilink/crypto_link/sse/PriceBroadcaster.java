@@ -1,6 +1,8 @@
 package com.evilink.crypto_link.sse;
 
 import com.evilink.crypto_link.security.ApiKeyStore;
+import com.evilink.crypto_link.security.LegacyAuthenticationService;
+import com.evilink.crypto_link.security.PlanLimits;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -22,14 +24,15 @@ import org.slf4j.LoggerFactory;
 @Component
 public class PriceBroadcaster {
 
-  private final ApiKeyStore store;
+  private final LegacyAuthenticationService authentication;
 
-  public PriceBroadcaster(ApiKeyStore store) {
-    this.store = store;
+  public PriceBroadcaster(
+      LegacyAuthenticationService authentication) {
+
+    this.authentication = authentication;
   }
 
-  private static final Logger log =
-        LoggerFactory.getLogger(PriceBroadcaster.class);
+  private static final Logger log = LoggerFactory.getLogger(PriceBroadcaster.class);
 
   public static class Subscription {
     public final SseEmitter emitter;
@@ -47,34 +50,45 @@ public class PriceBroadcaster {
   private final ConcurrentHashMap<String, CopyOnWriteArrayList<Subscription>> byKey = new ConcurrentHashMap<>();
 
   public SseEmitter subscribe(
-        String apiKey,
-        List<String> symbols,
-        String fiat)
-        throws TooManyConnectionsException {
+      String apiKey,
+      List<String> symbols,
+      String fiat)
+      throws TooManyConnectionsException {
 
     if (apiKey == null || apiKey.isBlank()) {
-        throw new ResponseStatusException(
-                HttpStatus.UNAUTHORIZED,
-                "Unauthorized"
-        );
+      throw new ResponseStatusException(
+          HttpStatus.UNAUTHORIZED,
+          "Unauthorized");
     }
 
     String key = apiKey.trim();
 
     // Always resolve the current plan
 
-    ApiKeyStore.Plan plan = store.resolvePlan(key)
-            .orElseThrow(() ->
-                    new ResponseStatusException(
-                            HttpStatus.UNAUTHORIZED,
-                            "Unauthorized"
-                    )
-            );
+    LegacyAuthenticationService.Access access;
 
-    int limit = plan.sseConnections;
+    try {
 
-    if (limit <= 0) {
-        throw new TooManyConnectionsException(limit);
+      access = authentication.resolve(key)
+          .orElseThrow(() -> new ResponseStatusException(
+              HttpStatus.UNAUTHORIZED,
+              "Unauthorized"));
+
+    } catch (DataAccessException ex) {
+
+      throw new ResponseStatusException(
+          HttpStatus.SERVICE_UNAVAILABLE,
+          "Authentication unavailable");
+    }
+
+    ApiKeyStore.Plan plan = access.plan();
+
+    PlanLimits limits = access.limits();
+
+    int limit = limits.sseConnections();
+
+    if (!limits.allowsSse()) {
+      throw new TooManyConnectionsException(limit);
     }
 
     // Normalize requested symbols
@@ -83,42 +97,38 @@ public class PriceBroadcaster {
 
     if (symbols != null) {
 
-        for (String symbol : symbols) {
+      for (String symbol : symbols) {
 
-            if (symbol != null && !symbol.isBlank()) {
+        if (symbol != null && !symbol.isBlank()) {
 
-                symSet.add(
-                        symbol.trim()
-                                .toUpperCase(Locale.ROOT)
-                );
-            }
+          symSet.add(
+              symbol.trim()
+                  .toUpperCase(Locale.ROOT));
         }
+      }
     }
 
     if (symSet.isEmpty()) {
-        symSet.addAll(List.of("BTC", "ETH"));
+      symSet.addAll(List.of("BTC", "ETH"));
     }
 
-    if (symSet.size() > plan.maxSymbols) {
+    if (symSet.size() > limits.maxPriceSymbols()) {
 
-        throw new ResponseStatusException(
-                HttpStatus.BAD_REQUEST,
-                "Symbol limit exceeded"
-        );
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST,
+          "Symbol limit exceeded");
     }
 
-    String fiatUpper =
-            fiat == null || fiat.isBlank()
-                    ? "USD"
-                    : fiat.trim().toUpperCase(Locale.ROOT);
+    String fiatUpper = fiat == null || fiat.isBlank()
+        ? "USD"
+        : fiat.trim().toUpperCase(Locale.ROOT);
 
     SseEmitter emitter = new SseEmitter(0L);
 
     Subscription sub = new Subscription(
-            emitter,
-            Collections.unmodifiableSet(symSet),
-            fiatUpper
-    );
+        emitter,
+        Collections.unmodifiableSet(symSet),
+        fiatUpper);
 
     // Register cleanup callbacks
 
@@ -134,79 +144,76 @@ public class PriceBroadcaster {
 
     byKey.compute(key, (ignored, existing) -> {
 
-        var subscriptions = existing == null
-                ? new CopyOnWriteArrayList<Subscription>()
-                : existing;
+      var subscriptions = existing == null
+          ? new CopyOnWriteArrayList<Subscription>()
+          : existing;
 
-        if (subscriptions.size() >= limit) {
-            return subscriptions;
-        }
-
-        subscriptions.add(sub);
-
-        admitted.set(true);
-
+      if (subscriptions.size() >= limit) {
         return subscriptions;
+      }
+
+      subscriptions.add(sub);
+
+      admitted.set(true);
+
+      return subscriptions;
     });
 
     if (!admitted.get()) {
-        throw new TooManyConnectionsException(limit);
+      throw new TooManyConnectionsException(limit);
     }
 
     // Initial event
 
     try {
 
-        emitter.send(
-                SseEmitter.event()
-                        .name("hello")
-                        .data(Map.of(
-                                "ok", true,
-                                "plan", plan.name(),
-                                "fiat", sub.fiat,
-                                "symbols", sub.symbols,
-                                "ts", OffsetDateTime.now()
-                                        .toString()
-                        ))
-        );
+      emitter.send(
+          SseEmitter.event()
+              .name("hello")
+              .data(Map.of(
+                  "ok", true,
+                  "plan", plan.name(),
+                  "fiat", sub.fiat,
+                  "symbols", sub.symbols,
+                  "ts", OffsetDateTime.now()
+                      .toString())));
 
     } catch (IOException | IllegalStateException ex) {
 
-        removeSub(key, sub);
+      removeSub(key, sub);
     }
 
     return emitter;
   }
 
   private void removeSub(
-        String apiKey,
-        Subscription sub) {
+      String apiKey,
+      Subscription sub) {
 
     byKey.computeIfPresent(
-            apiKey,
-            (key, subscriptions) -> {
+        apiKey,
+        (key, subscriptions) -> {
 
-                subscriptions.remove(sub);
+          subscriptions.remove(sub);
 
-                return subscriptions.isEmpty()
-                        ? null
-                        : subscriptions;
-            }
-    );
+          return subscriptions.isEmpty()
+              ? null
+              : subscriptions;
+        });
   }
 
   private void closeSubscription(
-          String apiKey,
-          Subscription sub) {
+      String apiKey,
+      Subscription sub) {
 
-      removeSub(apiKey, sub);
+    removeSub(apiKey, sub);
 
-      try {
-          sub.emitter.complete();
+    try {
+      sub.emitter.complete();
 
-      } catch (IllegalStateException ignored) {
-          // Emitter already completed
-      }
+    } catch (IllegalStateException ignored) {
+      // Emitter already completed
+    }
   }
 
   /** Para el poller: qué piden los clientes ahorita (para optimizar llamadas) */
@@ -215,7 +222,8 @@ public class PriceBroadcaster {
 
     for (var entry : byKey.entrySet()) {
       for (Subscription sub : entry.getValue()) {
-        if (sub == null) continue;
+        if (sub == null)
+          continue;
         out.computeIfAbsent(sub.fiat, k -> new LinkedHashSet<>()).addAll(sub.symbols);
       }
     }
@@ -231,22 +239,23 @@ public class PriceBroadcaster {
       CopyOnWriteArrayList<Subscription> subs = entry.getValue();
 
       for (Subscription sub : subs) {
-        if (!sub.fiat.equalsIgnoreCase(F)) continue;
+        if (!sub.fiat.equalsIgnoreCase(F))
+          continue;
 
         // filtra solo símbolos que pidió ese cliente
         Map<String, Object> filtered = new LinkedHashMap<>();
         for (String s : sub.symbols) {
           Object v = pricesBySymbol.get(s);
-          if (v != null) filtered.put(s, v);
+          if (v != null)
+            filtered.put(s, v);
         }
 
         try {
           sub.emitter.send(SseEmitter.event().name("price").data(Map.of(
-            "ts", payload.get("ts"),
-            "fiat", payload.get("fiat"),
-            "source", payload.get("source"),
-            "prices", filtered
-          )));
+              "ts", payload.get("ts"),
+              "fiat", payload.get("fiat"),
+              "source", payload.get("source"),
+              "prices", filtered)));
         } catch (IOException | IllegalStateException ex) {
           // ✅ cleanup completo
           removeSub(apiKey, sub);
@@ -263,83 +272,79 @@ public class PriceBroadcaster {
 
   public void broadcastPing() {
 
-      for (var entry : byKey.entrySet()) {
+    for (var entry : byKey.entrySet()) {
 
-          String apiKey = entry.getKey();
+      String apiKey = entry.getKey();
 
-          List<Subscription> subscriptions =
-                  List.copyOf(entry.getValue());
+      List<Subscription> subscriptions = List.copyOf(entry.getValue());
 
-          if (subscriptions.isEmpty()) {
-              continue;
-          }
-
-          ApiKeyStore.Plan plan;
-
-          try {
-
-              plan = store.resolvePlan(apiKey)
-                      .orElse(null);
-
-          } catch (DataAccessException ex) {
-
-              log.warn(
-                      "SSE credential revalidation failed: {}",
-                      ex.getClass().getSimpleName()
-              );
-
-              plan = null;
-          }
-
-          // Revoked, expired or no longer authorized
-
-          if (plan == null
-                  || plan.sseConnections <= 0
-                  || subscriptions.size()
-                          > plan.sseConnections) {
-
-              for (Subscription sub : subscriptions) {
-
-                  closeSubscription(apiKey, sub);
-              }
-
-              continue;
-          }
-
-          for (Subscription sub : subscriptions) {
-
-              // Validate symbol limits after plan changes
-
-              if (sub.symbols.size() > plan.maxSymbols) {
-
-                  closeSubscription(apiKey, sub);
-
-                  continue;
-              }
-
-              try {
-
-                  sub.emitter.send(
-                          SseEmitter.event()
-                                  .name("ping")
-                                  .data(Map.of(
-                                          "ok", true,
-                                          "ts", OffsetDateTime.now()
-                                                  .toString()
-                                  ))
-                  );
-
-              } catch (IOException | IllegalStateException ex) {
-
-                  removeSub(apiKey, sub);
-              }
-          }
+      if (subscriptions.isEmpty()) {
+        continue;
       }
+
+      PlanLimits limits;
+
+      try {
+
+        limits = authentication.resolve(apiKey)
+            .map(LegacyAuthenticationService.Access::limits)
+            .orElse(null);
+
+      } catch (DataAccessException ex) {
+
+        log.warn(
+            "SSE credential revalidation failed: {}",
+            ex.getClass().getSimpleName());
+
+        limits = null;
+      }
+
+      // Consumer or credential no longer authorized
+
+      if (limits == null
+          || !limits.allowsSse()
+          || subscriptions.size() > limits.sseConnections()) {
+
+        for (Subscription sub : subscriptions) {
+          closeSubscription(apiKey, sub);
+        }
+
+        continue;
+      }
+
+      for (Subscription sub : subscriptions) {
+
+        if (sub.symbols.size() > limits.maxPriceSymbols()) {
+
+          closeSubscription(apiKey, sub);
+
+          continue;
+        }
+
+        try {
+
+          sub.emitter.send(
+              SseEmitter.event()
+                  .name("ping")
+                  .data(Map.of(
+                      "ok", true,
+                      "ts", OffsetDateTime.now()
+                          .toString())));
+
+        } catch (IOException | IllegalStateException ex) {
+
+          removeSub(apiKey, sub);
+        }
+      }
+    }
   }
 
   public static class TooManyConnectionsException extends Exception {
     public final int max;
-    public TooManyConnectionsException(int max) { this.max = max; }
+
+    public TooManyConnectionsException(int max) {
+      this.max = max;
+    }
   }
 
   public int activeConnections() {

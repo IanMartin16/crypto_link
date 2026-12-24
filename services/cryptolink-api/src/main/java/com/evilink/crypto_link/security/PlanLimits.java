@@ -18,8 +18,7 @@ public record PlanLimits(
                 || sseConnections < 0) {
 
             throw new IllegalArgumentException(
-                    "Invalid plan limits"
-            );
+                    "Invalid plan limits");
         }
 
         capabilities = Set.copyOf(capabilities);

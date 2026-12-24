@@ -31,8 +31,7 @@ public class ConsumerContextService {
         byte[] keyHash = ApiKeyHasher.hash(normalizedKey);
 
         return repository.findByHash(keyHash)
-                .flatMap(row ->
-                        evaluate(row, Instant.now()));
+                .flatMap(row -> evaluate(row, Instant.now()));
     }
 
     static Optional<ConsumerContext> evaluate(
@@ -51,8 +50,7 @@ public class ConsumerContextService {
 
         CredentialStatus credentialStatus = parseEnum(
                 CredentialStatus.class,
-                row.credentialStatus()
-        );
+                row.credentialStatus());
 
         if (credentialStatus != CredentialStatus.ACTIVE
                 || row.revokedAt() != null) {
@@ -76,8 +74,7 @@ public class ConsumerContextService {
 
         ConsumerStatus consumerStatus = parseEnum(
                 ConsumerStatus.class,
-                row.consumerStatus()
-        );
+                row.consumerStatus());
 
         if (consumerStatus != ConsumerStatus.ACTIVE) {
             return Optional.empty();
@@ -87,8 +84,7 @@ public class ConsumerContextService {
 
         ConsumerType consumerType = parseEnum(
                 ConsumerType.class,
-                row.consumerType()
-        );
+                row.consumerType());
 
         if (consumerType == null
                 || consumerType == ConsumerType.UNCLASSIFIED) {
@@ -100,8 +96,7 @@ public class ConsumerContextService {
 
         ApiKeyStore.Plan plan = parseEnum(
                 ApiKeyStore.Plan.class,
-                row.consumerPlan()
-        );
+                row.consumerPlan());
 
         if (row.consumerPlan() != null && plan == null) {
             return Optional.empty();
@@ -113,8 +108,7 @@ public class ConsumerContextService {
 
             ApiKeyStore.Plan legacyPlan = parseEnum(
                     ApiKeyStore.Plan.class,
-                    row.credentialPlan()
-            );
+                    row.credentialPlan());
 
             if (plan == null || plan != legacyPlan) {
                 return Optional.empty();
@@ -129,9 +123,7 @@ public class ConsumerContextService {
                         row.credentialId(),
                         consumerType,
                         plan,
-                        expiresAt
-                )
-        );
+                        expiresAt));
     }
 
     private static <E extends Enum<E>> E parseEnum(
@@ -146,11 +138,123 @@ public class ConsumerContextService {
 
             return Enum.valueOf(
                     enumType,
-                    value.trim().toUpperCase(Locale.ROOT)
-            );
+                    value.trim().toUpperCase(Locale.ROOT));
 
         } catch (IllegalArgumentException e) {
             return null;
         }
+    }
+
+    public record LegacyAccess(
+            ApiKeyStore.Plan plan,
+            Optional<ConsumerContext> consumerContext) {
+
+        public boolean isIdentityBacked() {
+            return consumerContext.isPresent();
+        }
+    }
+
+    public Optional<LegacyAccess> resolveLegacyAccess(
+            String apiKey) {
+
+        if (apiKey == null || apiKey.isBlank()) {
+            return Optional.empty();
+        }
+
+        byte[] keyHash = ApiKeyHasher.hash(
+                apiKey.trim());
+
+        return repository.findByHash(keyHash)
+                .flatMap(row -> evaluateLegacyAccess(
+                        row,
+                        Instant.now()));
+    }
+
+    static Optional<LegacyAccess> evaluateLegacyAccess(
+            CredentialConsumerRow row,
+            Instant now) {
+
+        if (row == null) {
+            return Optional.empty();
+        }
+
+        // 1. Validate compatibility plan
+
+        ApiKeyStore.Plan credentialPlan = parseEnum(
+                ApiKeyStore.Plan.class,
+                row.credentialPlan());
+
+        ApiKeyStore.Plan consumerPlan = parseEnum(
+                ApiKeyStore.Plan.class,
+                row.consumerPlan());
+
+        if (credentialPlan == null
+                || credentialPlan != consumerPlan) {
+
+            return Optional.empty();
+        }
+
+        // 2. Prefer authenticated consumer identity
+
+        Optional<ConsumerContext> context = evaluate(row, now);
+
+        if (context.isPresent()) {
+
+            return Optional.of(
+                    new LegacyAccess(
+                            credentialPlan,
+                            context));
+        }
+
+        // 3. Explicit legacy compatibility
+
+        ConsumerType type = parseEnum(
+                ConsumerType.class,
+                row.consumerType());
+
+        ConsumerStatus status = parseEnum(
+                ConsumerStatus.class,
+                row.consumerStatus());
+
+        if (type != ConsumerType.UNCLASSIFIED
+                || status != ConsumerStatus.PENDING_REVIEW) {
+
+            return Optional.empty();
+        }
+
+        // 4. Validate identity references
+
+        if (row.consumerId() == null
+                || row.credentialId() == null) {
+
+            return Optional.empty();
+        }
+
+        // 5. Validate legacy credential status
+
+        CredentialStatus credentialStatus = parseEnum(
+                CredentialStatus.class,
+                row.credentialStatus());
+
+        if (credentialStatus != CredentialStatus.ACTIVE
+                || row.revokedAt() != null) {
+
+            return Optional.empty();
+        }
+
+        // 6. Validate expiration
+
+        if (row.expiresAt() != null
+                && !row.expiresAt().toInstant().isAfter(now)) {
+
+            return Optional.empty();
+        }
+
+        // 7. Grant temporary V1 compatibility only
+
+        return Optional.of(
+                new LegacyAccess(
+                        credentialPlan,
+                        Optional.empty()));
     }
 }
